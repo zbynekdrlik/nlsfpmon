@@ -11,21 +11,23 @@ pub struct PortStats {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Event {
     pub event: &'static str,
-    pub switch: String,
-    pub port: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub switch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prev_fcs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_fcs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delta: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
     pub timestamp: String,
 }
 
 #[async_trait::async_trait]
 pub trait PortStatsSource: Send + Sync {
-    /// Fetch the switch's RouterOS /system identity name.
-    /// Caller falls back to the config `name` on Err.
     async fn fetch_identity(
         &self,
         host: &str,
@@ -34,7 +36,6 @@ pub trait PortStatsSource: Send + Sync {
         password: &str,
     ) -> anyhow::Result<String>;
 
-    /// Poll one switch and return SFP-prefixed ports with their FCS counter and running flag.
     async fn poll(
         &self,
         switch_name: &str,
@@ -46,7 +47,6 @@ pub trait PortStatsSource: Send + Sync {
     ) -> anyhow::Result<Vec<PortStats>>;
 }
 
-/// Injected clock for testable time-based logic in the monitor.
 pub trait Clock: Send + Sync {
     fn now(&self) -> Instant;
 }
@@ -67,11 +67,12 @@ mod tests {
     fn fcs_event_serializes_with_all_three_fcs_fields() {
         let e = Event {
             event: "fcs_error_grew",
-            switch: "snv-fast-rack".into(),
-            port: "sfp-sfpplus1".into(),
+            switch: Some("snv-fast-rack".into()),
+            port: Some("sfp-sfpplus1".into()),
             prev_fcs: Some(12),
             new_fcs: Some(17),
             delta: Some(5),
+            text: None,
             timestamp: "2026-05-07T11:30:00Z".into(),
         };
         let json = serde_json::to_value(&e).unwrap();
@@ -82,27 +83,49 @@ mod tests {
         assert_eq!(json["new_fcs"], 17);
         assert_eq!(json["delta"], 5);
         assert_eq!(json["timestamp"], "2026-05-07T11:30:00Z");
+        assert!(json.get("text").is_none());
     }
 
     #[test]
-    fn link_event_omits_fcs_fields() {
+    fn link_event_omits_fcs_and_text_fields() {
         let e = Event {
             event: "port_connected",
-            switch: "snv-fast-rack".into(),
-            port: "sfp-sfpplus1".into(),
+            switch: Some("snv-fast-rack".into()),
+            port: Some("sfp-sfpplus1".into()),
             prev_fcs: None,
             new_fcs: None,
             delta: None,
+            text: None,
             timestamp: "2026-05-07T11:30:00Z".into(),
         };
         let json = serde_json::to_value(&e).unwrap();
         assert_eq!(json["event"], "port_connected");
-        assert!(
-            json.get("prev_fcs").is_none(),
-            "prev_fcs should be omitted, got: {}",
-            json
-        );
+        assert!(json.get("prev_fcs").is_none());
         assert!(json.get("new_fcs").is_none());
         assert!(json.get("delta").is_none());
+        assert!(json.get("text").is_none());
+        assert_eq!(json["switch"], "snv-fast-rack");
+        assert_eq!(json["port"], "sfp-sfpplus1");
+    }
+
+    #[test]
+    fn startup_event_omits_per_port_fields() {
+        let e = Event {
+            event: "nlsfpmon_started",
+            switch: None,
+            port: None,
+            prev_fcs: None,
+            new_fcs: None,
+            delta: None,
+            text: Some("🚀 nlsfpmon started\n...".into()),
+            timestamp: "2026-05-07T11:30:00Z".into(),
+        };
+        let json = serde_json::to_value(&e).unwrap();
+        assert_eq!(json["event"], "nlsfpmon_started");
+        assert!(json["text"].as_str().unwrap().starts_with("🚀"));
+        assert_eq!(json["timestamp"], "2026-05-07T11:30:00Z");
+        assert!(json.get("switch").is_none());
+        assert!(json.get("port").is_none());
+        assert!(json.get("prev_fcs").is_none());
     }
 }
