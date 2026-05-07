@@ -1,0 +1,57 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-prod
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+      - name: build
+        run: cargo build --release --target x86_64-unknown-linux-gnu
+      - name: upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: nlsfpmon-binary
+          path: target/x86_64-unknown-linux-gnu/release/nlsfpmon
+          retention-days: 7
+
+  deploy:
+    needs: build
+    runs-on: [self-hosted, companion]
+    steps:
+      - uses: actions/checkout@v4
+      - name: download binary
+        uses: actions/download-artifact@v4
+        with:
+          name: nlsfpmon-binary
+          path: artifact/
+      - name: stage files in /tmp
+        env:
+          CONFIG_YAML: ${{ secrets.NLSFPMON_CONFIG_YAML }}
+        run: |
+          install -m 0755 artifact/nlsfpmon /tmp/nlsfpmon
+          install -m 0644 deploy/nlsfpmon.service /tmp/nlsfpmon.service
+          install -m 0755 deploy/install.sh /tmp/install.sh
+          umask 077
+          printf '%s' "$CONFIG_YAML" > /tmp/config.yaml
+      - name: install + restart
+        run: bash /tmp/install.sh
+      - name: verify active
+        run: |
+          systemctl is-active nlsfpmon
+          journalctl -u nlsfpmon -n 30 --no-pager
+      - name: cleanup config
+        if: always()
+        run: rm -f /tmp/config.yaml
