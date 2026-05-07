@@ -1,4 +1,13 @@
 /target
 *.swp
 .DS_Store
+
+# Secrets — never commit
 config.yaml
+.env
+.env.local
+*.env.local
+*.pem
+*.key
+credentials.json
+TARGETS.md

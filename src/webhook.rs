@@ -31,13 +31,20 @@ impl WebhookClient {
             tracing::info!(event = %event.event, switch = %event.switch, port = %event.port, "webhook ok");
             Ok(true)
         } else if status.is_client_error() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_body_lossy(resp).await;
             tracing::error!(status = %status, body = %body, "webhook 4xx (will NOT retry)");
             Ok(false)
         } else {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_body_lossy(resp).await;
             anyhow::bail!("webhook 5xx: {} body={}", status, body)
         }
+    }
+}
+
+async fn read_body_lossy(resp: reqwest::Response) -> String {
+    match resp.bytes().await {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(e) => format!("<body read error: {}>", e),
     }
 }
 

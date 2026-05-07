@@ -1,8 +1,9 @@
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
+use std::fmt;
 use std::path::Path;
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct SwitchConfig {
     pub name: String,
     pub host: String,
@@ -10,6 +11,18 @@ pub struct SwitchConfig {
     pub password: String,
     #[serde(default = "default_api_port")]
     pub port: u16,
+}
+
+impl fmt::Debug for SwitchConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SwitchConfig")
+            .field("name", &self.name)
+            .field("host", &self.host)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("port", &self.port)
+            .finish()
+    }
 }
 
 fn default_api_port() -> u16 {
@@ -92,6 +105,20 @@ switches:
         assert_eq!(cfg.sfp_name_prefix, "sfp"); // default
         assert_eq!(cfg.switches[0].port, 8728); // default
         assert_eq!(cfg.switches.len(), 1);
+    }
+
+    #[test]
+    fn debug_redacts_password() {
+        let sw = SwitchConfig {
+            name: "sw1".into(),
+            host: "10.0.0.1".into(),
+            username: "admin".into(),
+            password: "supersecret".into(),
+            port: 8728,
+        };
+        let s = format!("{:?}", sw);
+        assert!(!s.contains("supersecret"), "password leaked: {}", s);
+        assert!(s.contains("<redacted>"));
     }
 
     #[test]
