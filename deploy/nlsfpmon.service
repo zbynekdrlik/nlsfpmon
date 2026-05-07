@@ -1,0 +1,17 @@
+[Unit]
+Description=NL SFP port FCS error monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/nlsfpmon --config /etc/nlsfpmon/config.yaml
+Restart=on-failure
+RestartSec=10
+User=nlsfpmon
+Group=nlsfpmon
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
