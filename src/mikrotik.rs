@@ -18,6 +18,48 @@ impl Default for MikrotikSource {
 
 #[async_trait::async_trait]
 impl PortStatsSource for MikrotikSource {
+    async fn fetch_identity(
+        &self,
+        host: &str,
+        port: u16,
+        username: &str,
+        password: &str,
+    ) -> Result<String> {
+        let addr = format!("{}:{}", host, port);
+        let device = MikrotikDevice::connect(addr.as_str(), username, Some(password))
+            .await
+            .with_context(|| format!("connect for identity ({})", addr))?;
+
+        let cmd = CommandBuilder::new()
+            .command("/system/identity/print")
+            .build();
+        let mut rx = device
+            .send_command(cmd)
+            .await
+            .with_context(|| format!("send /system/identity/print to {}", addr))?;
+
+        while let Some(event) = rx.recv().await {
+            match event {
+                Event::Reply { response, .. } => {
+                    if let Some(name) = response.attributes.get("name").and_then(|v| v.as_deref()) {
+                        return Ok(name.to_string());
+                    }
+                }
+                Event::Done { .. } | Event::Empty { .. } => break,
+                Event::Trap { response, .. } => {
+                    return Err(anyhow!(
+                        "RouterOS trap fetching identity: {}",
+                        response.message
+                    ));
+                }
+                Event::Fatal { reason } => {
+                    return Err(anyhow!("RouterOS fatal fetching identity: {}", reason));
+                }
+            }
+        }
+        Err(anyhow!("/system/identity/print returned no name attribute"))
+    }
+
     async fn poll(
         &self,
         switch_name: &str,
@@ -81,9 +123,15 @@ impl PortStatsSource for MikrotikSource {
                             continue;
                         }
                     };
+                    let running = attrs
+                        .get("running")
+                        .and_then(|v| v.as_deref())
+                        .map(|s| s.eq_ignore_ascii_case("true"))
+                        .unwrap_or(false);
                     out.push(PortStats {
                         name,
                         fcs_error: fcs,
+                        running,
                     });
                 }
                 Event::Done { .. } | Event::Empty { .. } => break,
