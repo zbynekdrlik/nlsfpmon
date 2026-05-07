@@ -35,6 +35,21 @@ pub struct PortState {
     pub healthy_reported: bool,
 }
 
+/// What we saw on one switch during one cycle. Used by monitor::run to build the startup summary.
+#[derive(Debug, Clone)]
+pub struct SwitchObservation {
+    pub display_name: String,
+    pub reachable: bool,
+    pub error: Option<String>,
+    pub ports: Vec<crate::types::PortStats>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CycleResult {
+    pub fires: usize,
+    pub switches: Vec<SwitchObservation>,
+}
+
 pub struct State {
     inner: HashMap<(String, String), PortState>,
 }
@@ -123,8 +138,9 @@ pub async fn run_cycle(
     source: Arc<dyn PortStatsSource>,
     webhook: &WebhookClient,
     clock: &dyn Clock,
-) -> usize {
+) -> CycleResult {
     let mut fires = 0;
+    let mut observations: Vec<SwitchObservation> = Vec::with_capacity(cfg.switches.len());
     let healthy_after = Duration::from_secs(cfg.healthy_after_reconnect_secs);
     for sw in &cfg.switches {
         let identity = match source
@@ -151,9 +167,21 @@ pub async fn run_cycle(
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(switch = %identity, error = %e, "poll failed, skipping switch this cycle");
+                observations.push(SwitchObservation {
+                    display_name: identity.clone(),
+                    reachable: false,
+                    error: Some(format!("{}", e)),
+                    ports: vec![],
+                });
                 continue;
             }
         };
+        observations.push(SwitchObservation {
+            display_name: identity.clone(),
+            reachable: true,
+            error: None,
+            ports: stats.clone(),
+        });
         for ps in stats {
             let prev = state.get(&identity, &ps.name);
             let now = clock.now();
@@ -248,7 +276,10 @@ pub async fn run_cycle(
             }
         }
     }
-    fires
+    CycleResult {
+        fires,
+        switches: observations,
+    }
 }
 
 pub async fn run(cfg: Config) -> anyhow::Result<()> {
@@ -264,8 +295,8 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         "starting monitor"
     );
     loop {
-        let fires = run_cycle(&cfg, &mut state, source.clone(), &webhook, clock.as_ref()).await;
-        tracing::debug!(fires = fires, "cycle complete");
+        let result = run_cycle(&cfg, &mut state, source.clone(), &webhook, clock.as_ref()).await;
+        tracing::debug!(fires = result.fires, "cycle complete");
         tokio::time::sleep(interval).await;
     }
 }

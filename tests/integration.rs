@@ -136,7 +136,9 @@ async fn fcs_error_grew_still_works_with_v0_2_event_struct() {
     let mut state = State::new();
     let mut total = 0;
     for _ in 0..4 {
-        total += run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
+        total += run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock)
+            .await
+            .fires;
     }
     assert_eq!(total, 1);
     server.verify().await;
