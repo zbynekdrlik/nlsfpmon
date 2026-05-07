@@ -283,3 +283,58 @@ async fn growth_during_post_reconnect_window_suppresses_healthy() {
 
     server.verify().await;
 }
+
+// Mirrors monitor::run's startup-summary logic without the infinite loop.
+// Verifies the summary fires exactly once across 3 cycles.
+#[tokio::test]
+async fn startup_summary_fires_once_after_first_cycle() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .and(body_partial_json(serde_json::json!({
+            "event": "nlsfpmon_started"
+        })))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let url = format!("{}/wh", server.uri());
+    let cfg = cfg(url.clone());
+    let webhook = WebhookClient::new(url).unwrap();
+    let source = Arc::new(MockSource::new(
+        "foh1",
+        vec![
+            vec![ps("sfp1", 0, true)],
+            vec![ps("sfp1", 0, true)],
+            vec![ps("sfp1", 0, true)],
+        ],
+    ));
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    let mut started = false;
+
+    for _ in 0..3 {
+        let result =
+            nlsfpmon::monitor::run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
+        if !started {
+            let text = nlsfpmon::startup::build_summary_text(&result.switches);
+            let event = nlsfpmon::types::Event {
+                event: "nlsfpmon_started",
+                switch: None,
+                port: None,
+                prev_fcs: None,
+                new_fcs: None,
+                delta: None,
+                text: Some(text),
+                timestamp: chrono::Utc::now().to_rfc3339(),
+            };
+            if webhook.post(&event).await.is_ok() {
+                started = true;
+            }
+        }
+    }
+
+    server.verify().await;
+}
