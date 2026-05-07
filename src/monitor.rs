@@ -294,9 +294,34 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         healthy_after_reconnect_secs = cfg.healthy_after_reconnect_secs,
         "starting monitor"
     );
+    let mut started = false;
     loop {
         let result = run_cycle(&cfg, &mut state, source.clone(), &webhook, clock.as_ref()).await;
         tracing::debug!(fires = result.fires, "cycle complete");
+
+        if !started {
+            let text = crate::startup::build_summary_text(&result.switches);
+            let event = Event {
+                event: "nlsfpmon_started",
+                switch: None,
+                port: None,
+                prev_fcs: None,
+                new_fcs: None,
+                delta: None,
+                text: Some(text),
+                timestamp: Utc::now().to_rfc3339(),
+            };
+            match webhook.post(&event).await {
+                Ok(_) => {
+                    started = true;
+                    tracing::info!("startup summary posted");
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "startup summary post failed; will retry next cycle");
+                }
+            }
+        }
+
         tokio::time::sleep(interval).await;
     }
 }
