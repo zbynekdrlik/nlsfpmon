@@ -1,6 +1,7 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use std::path::PathBuf;
+use tokio::signal::unix::{signal, SignalKind};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
@@ -25,12 +26,17 @@ async fn main() -> Result<()> {
     let cfg = nlsfpmon::config::Config::load(&args.config)?;
     tracing::info!(path = %args.config.display(), "config loaded");
 
+    let mut sigterm = signal(SignalKind::terminate()).context("install SIGTERM handler")?;
+
     tokio::select! {
         res = nlsfpmon::monitor::run(cfg) => {
             res?;
         }
         _ = tokio::signal::ctrl_c() => {
-            tracing::info!("ctrl-c received, shutting down");
+            tracing::info!("SIGINT received, shutting down");
+        }
+        _ = sigterm.recv() => {
+            tracing::info!("SIGTERM received, shutting down");
         }
     }
 

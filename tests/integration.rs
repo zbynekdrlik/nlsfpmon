@@ -4,7 +4,7 @@ use nlsfpmon::monitor::{run_cycle, State};
 use nlsfpmon::types::{PortStats, PortStatsSource};
 use nlsfpmon::webhook::WebhookClient;
 use std::sync::{Arc, Mutex};
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// Mock source that returns predetermined sequences of stats.
@@ -57,8 +57,17 @@ fn cfg(url: String) -> Config {
 #[tokio::test]
 async fn fires_once_when_fcs_grows_after_baseline() {
     let server = MockServer::start().await;
+    let expected_body = serde_json::json!({
+        "event": "fcs_error_grew",
+        "switch": "sw1",
+        "port": "sfp1",
+        "prev_fcs": 10,
+        "new_fcs": 15,
+        "delta": 5,
+    });
     Mock::given(method("POST"))
         .and(path("/wh"))
+        .and(body_partial_json(&expected_body))
         .respond_with(ResponseTemplate::new(200))
         .expect(1)
         .mount(&server)

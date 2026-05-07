@@ -35,13 +35,15 @@ impl PortStatsSource for MikrotikSource {
 
         let cmd = CommandBuilder::new()
             .command("/interface/ethernet/print")
-            .attribute("stats", None)
+            .attribute("stats-detail", None)
             .build();
 
-        let mut rx = device
-            .send_command(cmd)
-            .await
-            .with_context(|| format!("send /interface/ethernet/print stats to {}", switch_name))?;
+        let mut rx = device.send_command(cmd).await.with_context(|| {
+            format!(
+                "send /interface/ethernet/print stats-detail to {}",
+                switch_name
+            )
+        })?;
 
         let mut out = Vec::new();
         while let Some(event) = rx.recv().await {
@@ -55,11 +57,30 @@ impl PortStatsSource for MikrotikSource {
                     if !name.starts_with(sfp_prefix) {
                         continue;
                     }
-                    let fcs = attrs
-                        .get("rx-fcs-error")
-                        .and_then(|v| v.as_deref())
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(0);
+                    let raw = attrs.get("rx-fcs-error").and_then(|v| v.as_deref());
+                    let fcs = match raw {
+                        Some(s) => match s.parse::<u64>() {
+                            Ok(n) => n,
+                            Err(e) => {
+                                tracing::warn!(
+                                    switch = switch_name,
+                                    port = %name,
+                                    raw = s,
+                                    error = %e,
+                                    "rx-fcs-error not parseable; skipping port"
+                                );
+                                continue;
+                            }
+                        },
+                        None => {
+                            tracing::warn!(
+                                switch = switch_name,
+                                port = %name,
+                                "rx-fcs-error attribute missing on stats-detail row; skipping port"
+                            );
+                            continue;
+                        }
+                    };
                     out.push(PortStats {
                         name,
                         fcs_error: fcs,
