@@ -36,6 +36,8 @@ pub struct Config {
     pub poll_interval_secs: u64,
     #[serde(default = "default_sfp_prefix")]
     pub sfp_name_prefix: String,
+    #[serde(default = "default_healthy_secs")]
+    pub healthy_after_reconnect_secs: u64,
     pub switches: Vec<SwitchConfig>,
 }
 
@@ -45,6 +47,10 @@ fn default_poll_interval() -> u64 {
 
 fn default_sfp_prefix() -> String {
     "sfp".into()
+}
+
+fn default_healthy_secs() -> u64 {
+    900
 }
 
 impl Config {
@@ -73,6 +79,9 @@ impl Config {
         }
         if self.poll_interval_secs == 0 {
             return Err(anyhow!("config: poll_interval_secs must be > 0"));
+        }
+        if self.healthy_after_reconnect_secs == 0 {
+            return Err(anyhow!("config: healthy_after_reconnect_secs must be > 0"));
         }
         Ok(())
     }
@@ -168,5 +177,30 @@ switches:
         let f = write_tmp(yaml);
         let err = Config::load(f.path()).unwrap_err();
         assert!(err.to_string().contains("poll_interval_secs"));
+    }
+
+    #[test]
+    fn default_healthy_after_reconnect_secs_is_900() {
+        let yaml = r#"
+webhook_url: "https://example.com/wh"
+switches:
+  - { name: sw1, host: 10.0.0.1, username: a, password: b }
+"#;
+        let f = write_tmp(yaml);
+        let cfg = Config::load(f.path()).unwrap();
+        assert_eq!(cfg.healthy_after_reconnect_secs, 900);
+    }
+
+    #[test]
+    fn rejects_zero_healthy_after_reconnect_secs() {
+        let yaml = r#"
+webhook_url: "https://example.com/wh"
+healthy_after_reconnect_secs: 0
+switches:
+  - { name: sw1, host: 10.0.0.1, username: a, password: b }
+"#;
+        let f = write_tmp(yaml);
+        let err = Config::load(f.path()).unwrap_err();
+        assert!(err.to_string().contains("healthy_after_reconnect_secs"));
     }
 }
