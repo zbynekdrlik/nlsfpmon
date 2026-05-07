@@ -1,0 +1,59 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-prod
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+      - name: build
+        run: cargo build --release --target x86_64-unknown-linux-gnu
+
+      - name: write SSH key
+        env:
+          SSH_KEY: ${{ secrets.COMPANION_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "$SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H ${{ secrets.COMPANION_HOST }} >> ~/.ssh/known_hosts
+
+      - name: copy artifacts
+        run: |
+          scp -i ~/.ssh/id_ed25519 \
+            target/x86_64-unknown-linux-gnu/release/nlsfpmon \
+            deploy/nlsfpmon.service \
+            deploy/install.sh \
+            ${{ secrets.COMPANION_USER }}@${{ secrets.COMPANION_HOST }}:/tmp/
+
+      - name: copy config (from secret)
+        env:
+          CONFIG_YAML: ${{ secrets.NLSFPMON_CONFIG_YAML }}
+        run: |
+          echo "$CONFIG_YAML" > /tmp/config.yaml
+          scp -i ~/.ssh/id_ed25519 /tmp/config.yaml \
+            ${{ secrets.COMPANION_USER }}@${{ secrets.COMPANION_HOST }}:/tmp/config.yaml
+
+      - name: install + restart
+        run: |
+          ssh -i ~/.ssh/id_ed25519 \
+            ${{ secrets.COMPANION_USER }}@${{ secrets.COMPANION_HOST }} \
+            "bash /tmp/install.sh"
+
+      - name: verify active
+        run: |
+          ssh -i ~/.ssh/id_ed25519 \
+            ${{ secrets.COMPANION_USER }}@${{ secrets.COMPANION_HOST }} \
+            "systemctl is-active nlsfpmon && journalctl -u nlsfpmon -n 30 --no-pager"
