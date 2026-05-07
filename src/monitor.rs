@@ -1,12 +1,11 @@
 use crate::config::Config;
-use crate::types::{Event, PortStatsSource};
+use crate::types::{Clock, Event, PortStatsSource, SystemClock};
 use crate::webhook::WebhookClient;
 use chrono::Utc;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// Pure decision: given previous and new FCS counter, should we fire?
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
     Fire { prev: u64, new: u64, delta: u64 },
@@ -28,8 +27,16 @@ pub fn evaluate(prev: Option<u64>, new: u64) -> Decision {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PortState {
+    pub running: Option<bool>,
+    pub fcs: Option<u64>,
+    pub link_up_at: Option<Instant>,
+    pub healthy_reported: bool,
+}
+
 pub struct State {
-    inner: HashMap<(String, String), u64>,
+    inner: HashMap<(String, String), PortState>,
 }
 
 impl State {
@@ -39,13 +46,14 @@ impl State {
         }
     }
 
-    pub fn get(&self, switch: &str, port: &str) -> Option<u64> {
+    pub fn get(&self, switch: &str, port: &str) -> PortState {
         self.inner
             .get(&(switch.to_string(), port.to_string()))
-            .copied()
+            .cloned()
+            .unwrap_or_default()
     }
 
-    pub fn insert(&mut self, switch: &str, port: &str, value: u64) {
+    pub fn set(&mut self, switch: &str, port: &str, value: PortState) {
         self.inner
             .insert((switch.to_string(), port.to_string()), value);
     }
@@ -57,16 +65,78 @@ impl Default for State {
     }
 }
 
-/// Run one cycle of the monitor against the given source. Returns number of webhook fires.
-/// Public so the integration test can drive cycles without running the loop.
+/// One per-cycle decision for one port. Distinct from Decision (FCS-only).
+#[derive(Debug, PartialEq, Eq)]
+enum CycleEvent {
+    None,
+    PortDisconnected,
+    PortConnected,
+    FcsErrorGrew { prev: u64, new: u64, delta: u64 },
+    PortHealthyAfterReconnect,
+}
+
+/// Pure decision: given previous state and new observation, what event (if any) fires?
+fn pick_event(
+    prev: &PortState,
+    new_running: bool,
+    new_fcs: u64,
+    healthy_after_reconnect: Duration,
+    now: Instant,
+) -> CycleEvent {
+    // 1. Link transition
+    match (prev.running, new_running) {
+        (Some(true), false) => return CycleEvent::PortDisconnected,
+        (Some(false), true) => return CycleEvent::PortConnected,
+        _ => {}
+    }
+    // 2. FCS growth (only if running)
+    if new_running {
+        if let Decision::Fire {
+            prev: p,
+            new: n,
+            delta: d,
+        } = evaluate(prev.fcs, new_fcs)
+        {
+            return CycleEvent::FcsErrorGrew {
+                prev: p,
+                new: n,
+                delta: d,
+            };
+        }
+    }
+    // 3. Healthy after reconnect (only if running)
+    if new_running
+        && !prev.healthy_reported
+        && prev
+            .link_up_at
+            .is_some_and(|t| now.duration_since(t) >= healthy_after_reconnect)
+    {
+        return CycleEvent::PortHealthyAfterReconnect;
+    }
+    CycleEvent::None
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn run_cycle(
     cfg: &Config,
     state: &mut State,
     source: Arc<dyn PortStatsSource>,
     webhook: &WebhookClient,
+    clock: &dyn Clock,
 ) -> usize {
     let mut fires = 0;
+    let healthy_after = Duration::from_secs(cfg.healthy_after_reconnect_secs);
     for sw in &cfg.switches {
+        let identity = match source
+            .fetch_identity(&sw.host, sw.port, &sw.username, &sw.password)
+            .await
+        {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::warn!(switch = %sw.name, error = %e, "identity fetch failed; using config name");
+                sw.name.clone()
+            }
+        };
         let stats = match source
             .poll(
                 &sw.name,
@@ -80,76 +150,137 @@ pub async fn run_cycle(
         {
             Ok(s) => s,
             Err(e) => {
-                tracing::warn!(switch = %sw.name, error = %e, "poll failed, skipping switch this cycle");
+                tracing::warn!(switch = %identity, error = %e, "poll failed, skipping switch this cycle");
                 continue;
             }
         };
         for ps in stats {
-            let prev = state.get(&sw.name, &ps.name);
-            match evaluate(prev, ps.fcs_error) {
-                Decision::Fire { prev, new, delta } => {
-                    let event = Event {
-                        event: "fcs_error_grew",
-                        switch: sw.name.clone(),
-                        port: ps.name.clone(),
-                        prev_fcs: prev,
-                        new_fcs: new,
-                        delta,
-                        timestamp: Utc::now().to_rfc3339(),
-                    };
-                    match webhook.post(&event).await {
-                        Ok(true) => {
-                            fires += 1;
-                            state.insert(&sw.name, &ps.name, ps.fcs_error);
-                        }
-                        Ok(false) => {
-                            // 4xx: terminal, update state to avoid spam
-                            state.insert(&sw.name, &ps.name, ps.fcs_error);
-                        }
-                        Err(e) => {
-                            // 5xx / network: do NOT update state, retry next cycle
-                            tracing::warn!(error = %e, switch = %sw.name, port = %ps.name, "webhook failed; will retry next cycle");
-                        }
+            let prev = state.get(&identity, &ps.name);
+            let now = clock.now();
+            let evt = pick_event(&prev, ps.running, ps.fcs_error, healthy_after, now);
+
+            // Build webhook event if needed.
+            let webhook_event = match &evt {
+                CycleEvent::None => None,
+                CycleEvent::PortDisconnected => Some(Event {
+                    event: "port_disconnected",
+                    switch: identity.clone(),
+                    port: ps.name.clone(),
+                    prev_fcs: None,
+                    new_fcs: None,
+                    delta: None,
+                    timestamp: Utc::now().to_rfc3339(),
+                }),
+                CycleEvent::PortConnected => Some(Event {
+                    event: "port_connected",
+                    switch: identity.clone(),
+                    port: ps.name.clone(),
+                    prev_fcs: None,
+                    new_fcs: None,
+                    delta: None,
+                    timestamp: Utc::now().to_rfc3339(),
+                }),
+                CycleEvent::FcsErrorGrew {
+                    prev: p,
+                    new: n,
+                    delta: d,
+                } => Some(Event {
+                    event: "fcs_error_grew",
+                    switch: identity.clone(),
+                    port: ps.name.clone(),
+                    prev_fcs: Some(*p),
+                    new_fcs: Some(*n),
+                    delta: Some(*d),
+                    timestamp: Utc::now().to_rfc3339(),
+                }),
+                CycleEvent::PortHealthyAfterReconnect => Some(Event {
+                    event: "port_healthy_after_reconnect",
+                    switch: identity.clone(),
+                    port: ps.name.clone(),
+                    prev_fcs: None,
+                    new_fcs: None,
+                    delta: None,
+                    timestamp: Utc::now().to_rfc3339(),
+                }),
+            };
+
+            // Fire webhook (if any) and decide whether to commit state.
+            let commit = match &webhook_event {
+                None => true,
+                Some(e) => match webhook.post(e).await {
+                    Ok(true) => {
+                        fires += 1;
+                        true
                     }
+                    Ok(false) => true, // 4xx terminal — commit to avoid spam
+                    Err(err) => {
+                        tracing::warn!(error = %err, switch = %identity, port = %ps.name, "webhook failed; will retry next cycle");
+                        false
+                    }
+                },
+            };
+
+            if commit {
+                let mut next = prev.clone();
+                next.running = Some(ps.running);
+                next.fcs = Some(ps.fcs_error);
+                match evt {
+                    CycleEvent::PortDisconnected => {
+                        next.healthy_reported = true;
+                    }
+                    CycleEvent::PortConnected => {
+                        next.link_up_at = Some(now);
+                        next.healthy_reported = false;
+                    }
+                    CycleEvent::FcsErrorGrew { .. } => {
+                        next.healthy_reported = true;
+                    }
+                    CycleEvent::PortHealthyAfterReconnect => {
+                        next.healthy_reported = true;
+                    }
+                    CycleEvent::None => {}
                 }
-                Decision::Baseline | Decision::NoChange | Decision::Decreased => {
-                    state.insert(&sw.name, &ps.name, ps.fcs_error);
-                }
+                state.set(&identity, &ps.name, next);
             }
         }
     }
     fires
 }
 
-/// Long-running loop. Used by main.
 pub async fn run(cfg: Config) -> anyhow::Result<()> {
     let webhook = WebhookClient::new(cfg.webhook_url.clone())?;
     let source: Arc<dyn PortStatsSource> = Arc::new(crate::mikrotik::MikrotikSource::new());
+    let clock: Box<dyn Clock> = Box::new(SystemClock);
     let mut state = State::new();
     let interval = Duration::from_secs(cfg.poll_interval_secs);
     tracing::info!(
         switches = cfg.switches.len(),
         interval_secs = cfg.poll_interval_secs,
+        healthy_after_reconnect_secs = cfg.healthy_after_reconnect_secs,
         "starting monitor"
     );
     loop {
-        let fires = run_cycle(&cfg, &mut state, source.clone(), &webhook).await;
+        let fires = run_cycle(&cfg, &mut state, source.clone(), &webhook, clock.as_ref()).await;
         tracing::debug!(fires = fires, "cycle complete");
         tokio::time::sleep(interval).await;
     }
 }
 
 #[cfg(test)]
-mod evaluate_tests {
+mod tests {
     use super::*;
 
+    fn empty_state() -> PortState {
+        PortState::default()
+    }
+
     #[test]
-    fn first_sample_is_baseline() {
+    fn evaluate_first_sample_is_baseline() {
         assert_eq!(evaluate(None, 5), Decision::Baseline);
     }
 
     #[test]
-    fn growth_fires_with_delta() {
+    fn evaluate_growth_fires_with_delta() {
         assert_eq!(
             evaluate(Some(10), 17),
             Decision::Fire {
@@ -161,12 +292,175 @@ mod evaluate_tests {
     }
 
     #[test]
-    fn equal_does_not_fire() {
+    fn evaluate_equal_does_not_fire() {
         assert_eq!(evaluate(Some(10), 10), Decision::NoChange);
     }
 
     #[test]
-    fn decrease_does_not_fire() {
+    fn evaluate_decrease_does_not_fire() {
         assert_eq!(evaluate(Some(10), 3), Decision::Decreased);
+    }
+
+    fn t0() -> Instant {
+        Instant::now()
+    }
+
+    #[test]
+    fn first_observation_running_no_fire() {
+        let evt = pick_event(&empty_state(), true, 0, Duration::from_secs(900), t0());
+        assert_eq!(evt, CycleEvent::None);
+    }
+
+    #[test]
+    fn first_observation_down_no_fire() {
+        let evt = pick_event(&empty_state(), false, 0, Duration::from_secs(900), t0());
+        assert_eq!(evt, CycleEvent::None);
+    }
+
+    #[test]
+    fn link_up_to_down_fires_disconnected() {
+        let prev = PortState {
+            running: Some(true),
+            ..Default::default()
+        };
+        let evt = pick_event(&prev, false, 0, Duration::from_secs(900), t0());
+        assert_eq!(evt, CycleEvent::PortDisconnected);
+    }
+
+    #[test]
+    fn link_down_to_up_fires_connected() {
+        let prev = PortState {
+            running: Some(false),
+            ..Default::default()
+        };
+        let evt = pick_event(&prev, true, 0, Duration::from_secs(900), t0());
+        assert_eq!(evt, CycleEvent::PortConnected);
+    }
+
+    #[test]
+    fn growth_fires_when_running_steady() {
+        let prev = PortState {
+            running: Some(true),
+            fcs: Some(10),
+            ..Default::default()
+        };
+        let evt = pick_event(&prev, true, 17, Duration::from_secs(900), t0());
+        assert_eq!(
+            evt,
+            CycleEvent::FcsErrorGrew {
+                prev: 10,
+                new: 17,
+                delta: 7
+            }
+        );
+    }
+
+    #[test]
+    fn no_growth_event_when_port_down() {
+        let prev = PortState {
+            running: Some(true),
+            fcs: Some(10),
+            ..Default::default()
+        };
+        // running goes false — link transition wins, fcs growth not even considered
+        let evt = pick_event(&prev, false, 99, Duration::from_secs(900), t0());
+        assert_eq!(evt, CycleEvent::PortDisconnected);
+    }
+
+    #[test]
+    fn healthy_fires_after_window_with_no_errors() {
+        let start = t0();
+        let prev = PortState {
+            running: Some(true),
+            fcs: Some(0),
+            link_up_at: Some(start),
+            healthy_reported: false,
+        };
+        let evt = pick_event(
+            &prev,
+            true,
+            0,
+            Duration::from_secs(900),
+            start + Duration::from_secs(900),
+        );
+        assert_eq!(evt, CycleEvent::PortHealthyAfterReconnect);
+    }
+
+    #[test]
+    fn healthy_does_not_fire_before_window() {
+        let start = t0();
+        let prev = PortState {
+            running: Some(true),
+            fcs: Some(0),
+            link_up_at: Some(start),
+            healthy_reported: false,
+        };
+        let evt = pick_event(
+            &prev,
+            true,
+            0,
+            Duration::from_secs(900),
+            start + Duration::from_secs(899),
+        );
+        assert_eq!(evt, CycleEvent::None);
+    }
+
+    #[test]
+    fn healthy_does_not_fire_when_already_reported() {
+        let start = t0();
+        let prev = PortState {
+            running: Some(true),
+            fcs: Some(0),
+            link_up_at: Some(start),
+            healthy_reported: true,
+        };
+        let evt = pick_event(
+            &prev,
+            true,
+            0,
+            Duration::from_secs(900),
+            start + Duration::from_secs(900),
+        );
+        assert_eq!(evt, CycleEvent::None);
+    }
+
+    #[test]
+    fn healthy_does_not_fire_without_link_up_at() {
+        // Port was up at first observation, no recorded reconnect — healthy never fires.
+        let prev = PortState {
+            running: Some(true),
+            fcs: Some(0),
+            link_up_at: None,
+            healthy_reported: false,
+        };
+        let evt = pick_event(&prev, true, 0, Duration::from_secs(900), t0());
+        assert_eq!(evt, CycleEvent::None);
+    }
+
+    #[test]
+    fn growth_during_window_wins_over_healthy() {
+        // FCS grew at exactly 900s mark. Growth fires, not healthy.
+        let start = t0();
+        let prev = PortState {
+            running: Some(true),
+            fcs: Some(0),
+            link_up_at: Some(start),
+            healthy_reported: false,
+        };
+        let evt = pick_event(
+            &prev,
+            true,
+            5,
+            Duration::from_secs(900),
+            start + Duration::from_secs(900),
+        );
+        assert_eq!(
+            evt,
+            CycleEvent::FcsErrorGrew {
+                prev: 0,
+                new: 5,
+                delta: 5
+            }
+        );
     }
 }

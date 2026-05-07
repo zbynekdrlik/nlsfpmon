@@ -59,9 +59,9 @@ mod tests {
             event: "fcs_error_grew",
             switch: "sw1".into(),
             port: "sfp1".into(),
-            prev_fcs: 0,
-            new_fcs: 1,
-            delta: 1,
+            prev_fcs: Some(0),
+            new_fcs: Some(1),
+            delta: Some(1),
             timestamp: "2026-05-07T00:00:00Z".into(),
         }
     }
