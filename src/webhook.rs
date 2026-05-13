@@ -28,7 +28,7 @@ impl WebhookClient {
             .context("webhook send")?;
         let status = resp.status();
         if status.is_success() {
-            tracing::info!(event = %event.event, switch = %event.switch, port = %event.port, "webhook ok");
+            tracing::info!(event = %event.event, switch = ?event.switch, port = ?event.port, "webhook ok");
             Ok(true)
         } else if status.is_client_error() {
             let body = read_body_lossy(resp).await;
@@ -57,11 +57,12 @@ mod tests {
     fn sample_event() -> Event {
         Event {
             event: "fcs_error_grew",
-            switch: "sw1".into(),
-            port: "sfp1".into(),
+            switch: Some("sw1".into()),
+            port: Some("sfp1".into()),
             prev_fcs: Some(0),
             new_fcs: Some(1),
             delta: Some(1),
+            text: None,
             timestamp: "2026-05-07T00:00:00Z".into(),
         }
     }
