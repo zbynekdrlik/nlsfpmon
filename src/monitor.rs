@@ -33,6 +33,8 @@ pub struct PortState {
     pub fcs: Option<u64>,
     pub link_up_at: Option<Instant>,
     pub healthy_reported: bool,
+    /// Link-speed alert state (see `speed::decide_speed`). Tracked for every port.
+    pub speed_low: Option<bool>,
 }
 
 /// What we saw on one switch during one cycle. Used by monitor::run to build the startup summary.
@@ -52,12 +54,16 @@ pub struct CycleResult {
 
 pub struct State {
     inner: HashMap<(String, String), PortState>,
+    /// Completed poll cycles. Only cycle 0 (covered by the startup summary) may silently
+    /// baseline a slow port; afterwards an unseen slow port alerts.
+    cycles_completed: u64,
 }
 
 impl State {
     pub fn new() -> Self {
         Self {
             inner: HashMap::new(),
+            cycles_completed: 0,
         }
     }
 
@@ -183,103 +189,197 @@ pub async fn run_cycle(
             ports: stats.clone(),
         });
         for ps in stats {
-            let prev = state.get(&identity, &ps.name);
-            let now = clock.now();
-            let evt = pick_event(&prev, ps.running, ps.fcs_error, healthy_after, now);
-
-            // Build webhook event if needed.
-            let webhook_event = match &evt {
-                CycleEvent::None => None,
-                CycleEvent::PortDisconnected => Some(Event {
-                    event: "port_disconnected",
-                    switch: Some(identity.clone()),
-                    port: Some(ps.name.clone()),
-                    prev_fcs: None,
-                    new_fcs: None,
-                    delta: None,
-                    text: None,
-                    timestamp: Utc::now().to_rfc3339(),
-                }),
-                CycleEvent::PortConnected => Some(Event {
-                    event: "port_connected",
-                    switch: Some(identity.clone()),
-                    port: Some(ps.name.clone()),
-                    prev_fcs: None,
-                    new_fcs: None,
-                    delta: None,
-                    text: None,
-                    timestamp: Utc::now().to_rfc3339(),
-                }),
-                CycleEvent::FcsErrorGrew {
-                    prev: p,
-                    new: n,
-                    delta: d,
-                } => Some(Event {
-                    event: "fcs_error_grew",
-                    switch: Some(identity.clone()),
-                    port: Some(ps.name.clone()),
-                    prev_fcs: Some(*p),
-                    new_fcs: Some(*n),
-                    delta: Some(*d),
-                    text: None,
-                    timestamp: Utc::now().to_rfc3339(),
-                }),
-                CycleEvent::PortHealthyAfterReconnect => Some(Event {
-                    event: "port_healthy_after_reconnect",
-                    switch: Some(identity.clone()),
-                    port: Some(ps.name.clone()),
-                    prev_fcs: None,
-                    new_fcs: None,
-                    delta: None,
-                    text: None,
-                    timestamp: Utc::now().to_rfc3339(),
-                }),
-            };
-
-            // Fire webhook (if any) and decide whether to commit state.
-            let commit = match &webhook_event {
-                None => true,
-                Some(e) => match webhook.post(e).await {
-                    Ok(true) => {
-                        fires += 1;
-                        true
-                    }
-                    Ok(false) => true, // 4xx terminal — commit to avoid spam
-                    Err(err) => {
-                        tracing::warn!(error = %err, switch = %identity, port = %ps.name, "webhook failed; will retry next cycle");
-                        false
-                    }
-                },
-            };
-
-            if commit {
-                let mut next = prev.clone();
-                next.running = Some(ps.running);
-                next.fcs = Some(ps.fcs_error);
-                match evt {
-                    CycleEvent::PortDisconnected => {
-                        next.healthy_reported = true;
-                    }
-                    CycleEvent::PortConnected => {
-                        next.link_up_at = Some(now);
-                        next.healthy_reported = false;
-                    }
-                    CycleEvent::FcsErrorGrew { .. } => {
-                        next.healthy_reported = true;
-                    }
-                    CycleEvent::PortHealthyAfterReconnect => {
-                        next.healthy_reported = true;
-                    }
-                    CycleEvent::None => {}
-                }
-                state.set(&identity, &ps.name, next);
+            if ps.sfp {
+                fires +=
+                    process_sfp_port(&identity, &ps, state, webhook, clock, healthy_after).await;
             }
+            fires += process_speed(&identity, &ps, state, webhook, cfg.min_link_speed_mbps).await;
         }
     }
+    state.cycles_completed += 1;
     CycleResult {
         fires,
         switches: observations,
     }
+}
+
+/// Slow-link check for one port (any port, SFP or not). Returns 1 if an alert was posted.
+async fn process_speed(
+    identity: &str,
+    ps: &crate::types::PortStats,
+    state: &mut State,
+    webhook: &WebhookClient,
+    min_mbps: u64,
+) -> usize {
+    let mut cur = state.get(identity, &ps.name);
+    let rate_mbps = match ps.rate.as_deref() {
+        Some(raw) => {
+            let parsed = crate::speed::parse_rate_mbps(raw);
+            if parsed.is_none() {
+                tracing::warn!(switch = %identity, port = %ps.name, raw, "unparseable link rate; speed check skipped");
+            }
+            parsed
+        }
+        None => None,
+    };
+    // After the first cycle, a port never classified (rate was unknown, or its switch was
+    // unreachable at startup) is NOT in the startup summary — treat it as "was fine" so a
+    // slow rate alerts instead of being baselined silently.
+    let prev_low = match cur.speed_low {
+        None if state.cycles_completed > 0 => Some(false),
+        other => other,
+    };
+    let decision = crate::speed::decide_speed(prev_low, ps.running, rate_mbps, min_mbps);
+    if decision.next_low != cur.speed_low {
+        tracing::info!(
+            switch = %identity,
+            port = %ps.name,
+            running = ps.running,
+            rate = ?ps.rate,
+            min_mbps,
+            prev_low = ?cur.speed_low,
+            next_low = ?decision.next_low,
+            fire = decision.fire,
+            "link speed state change"
+        );
+    }
+    let mut fired = 0;
+    if decision.fire {
+        let rate = ps.rate.clone().unwrap_or_default();
+        let event = Event {
+            event: "port_speed_low",
+            switch: Some(identity.to_string()),
+            port: Some(ps.name.clone()),
+            prev_fcs: None,
+            new_fcs: None,
+            delta: None,
+            text: Some(crate::speed::alert_text(
+                identity, &ps.name, &rate, min_mbps,
+            )),
+            rate: Some(rate),
+            timestamp: Utc::now().to_rfc3339(),
+        };
+        match webhook.post(&event).await {
+            Ok(true) => fired = 1,
+            Ok(false) => {} // 4xx terminal — commit to avoid spam
+            Err(err) => {
+                tracing::warn!(error = %err, switch = %identity, port = %ps.name, "speed webhook failed; will retry next cycle");
+                return 0;
+            }
+        }
+    }
+    cur.speed_low = decision.next_low;
+    state.set(identity, &ps.name, cur);
+    fired
+}
+
+/// Existing SFP logic: link up/down, FCS growth, healthy-after-reconnect. Returns 1 if posted.
+async fn process_sfp_port(
+    identity: &str,
+    ps: &crate::types::PortStats,
+    state: &mut State,
+    webhook: &WebhookClient,
+    clock: &dyn Clock,
+    healthy_after: Duration,
+) -> usize {
+    let identity = identity.to_string();
+    let mut fires = 0;
+    let prev = state.get(&identity, &ps.name);
+    let now = clock.now();
+    let evt = pick_event(&prev, ps.running, ps.fcs_error, healthy_after, now);
+
+    // Build webhook event if needed.
+    let webhook_event = match &evt {
+        CycleEvent::None => None,
+        CycleEvent::PortDisconnected => Some(Event {
+            event: "port_disconnected",
+            switch: Some(identity.clone()),
+            port: Some(ps.name.clone()),
+            prev_fcs: None,
+            new_fcs: None,
+            delta: None,
+            rate: None,
+            text: None,
+            timestamp: Utc::now().to_rfc3339(),
+        }),
+        CycleEvent::PortConnected => Some(Event {
+            event: "port_connected",
+            switch: Some(identity.clone()),
+            port: Some(ps.name.clone()),
+            prev_fcs: None,
+            new_fcs: None,
+            delta: None,
+            rate: None,
+            text: None,
+            timestamp: Utc::now().to_rfc3339(),
+        }),
+        CycleEvent::FcsErrorGrew {
+            prev: p,
+            new: n,
+            delta: d,
+        } => Some(Event {
+            event: "fcs_error_grew",
+            switch: Some(identity.clone()),
+            port: Some(ps.name.clone()),
+            prev_fcs: Some(*p),
+            new_fcs: Some(*n),
+            delta: Some(*d),
+            rate: None,
+            text: None,
+            timestamp: Utc::now().to_rfc3339(),
+        }),
+        CycleEvent::PortHealthyAfterReconnect => Some(Event {
+            event: "port_healthy_after_reconnect",
+            switch: Some(identity.clone()),
+            port: Some(ps.name.clone()),
+            prev_fcs: None,
+            new_fcs: None,
+            delta: None,
+            rate: None,
+            text: None,
+            timestamp: Utc::now().to_rfc3339(),
+        }),
+    };
+
+    // Fire webhook (if any) and decide whether to commit state.
+    let commit = match &webhook_event {
+        None => true,
+        Some(e) => match webhook.post(e).await {
+            Ok(true) => {
+                fires += 1;
+                true
+            }
+            Ok(false) => true, // 4xx terminal — commit to avoid spam
+            Err(err) => {
+                tracing::warn!(error = %err, switch = %identity, port = %ps.name, "webhook failed; will retry next cycle");
+                false
+            }
+        },
+    };
+
+    if commit {
+        let mut next = prev.clone();
+        next.running = Some(ps.running);
+        next.fcs = Some(ps.fcs_error);
+        match evt {
+            CycleEvent::PortDisconnected => {
+                next.healthy_reported = true;
+            }
+            CycleEvent::PortConnected => {
+                next.link_up_at = Some(now);
+                next.healthy_reported = false;
+            }
+            CycleEvent::FcsErrorGrew { .. } => {
+                next.healthy_reported = true;
+            }
+            CycleEvent::PortHealthyAfterReconnect => {
+                next.healthy_reported = true;
+            }
+            CycleEvent::None => {}
+        }
+        state.set(&identity, &ps.name, next);
+    }
+    fires
 }
 
 pub async fn run(cfg: Config) -> anyhow::Result<()> {
@@ -300,7 +400,8 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         tracing::debug!(fires = result.fires, "cycle complete");
 
         if !started {
-            let text = crate::startup::build_summary_text(&result.switches);
+            let text =
+                crate::startup::build_summary_text(&result.switches, cfg.min_link_speed_mbps);
             let event = Event {
                 event: "nlsfpmon_started",
                 switch: None,
@@ -308,6 +409,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                 prev_fcs: None,
                 new_fcs: None,
                 delta: None,
+                rate: None,
                 text: Some(text),
                 timestamp: Utc::now().to_rfc3339(),
             };
@@ -435,6 +537,7 @@ mod tests {
             fcs: Some(0),
             link_up_at: Some(start),
             healthy_reported: false,
+            speed_low: None,
         };
         let evt = pick_event(
             &prev,
@@ -454,6 +557,7 @@ mod tests {
             fcs: Some(0),
             link_up_at: Some(start),
             healthy_reported: false,
+            speed_low: None,
         };
         let evt = pick_event(
             &prev,
@@ -473,6 +577,7 @@ mod tests {
             fcs: Some(0),
             link_up_at: Some(start),
             healthy_reported: true,
+            speed_low: None,
         };
         let evt = pick_event(
             &prev,
@@ -492,6 +597,7 @@ mod tests {
             fcs: Some(0),
             link_up_at: None,
             healthy_reported: false,
+            speed_low: None,
         };
         let evt = pick_event(&prev, true, 0, Duration::from_secs(900), t0());
         assert_eq!(evt, CycleEvent::None);
@@ -506,6 +612,7 @@ mod tests {
             fcs: Some(0),
             link_up_at: Some(start),
             healthy_reported: false,
+            speed_low: None,
         };
         let evt = pick_event(
             &prev,

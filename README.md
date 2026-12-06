@@ -1,7 +1,14 @@
 # nlsfpmon
 
-Monitors FCS error counters on SFP ports across MikroTik switches.
-Fires a webhook every time a counter grows.
+Monitors MikroTik switches and fires a webhook (n8n → Discord) on:
+
+- `fcs_error_grew` — FCS error counter grew on an SFP port
+- `port_disconnected` / `port_connected` / `port_healthy_after_reconnect` — SFP link changes
+- `port_speed_low` — ANY ethernet port (copper or SFP) linked up below `min_link_speed_mbps`
+  (default 1000). Fires on the transition (link came up slow, or rate dropped); ports already
+  slow when the daemon starts are listed in the `nlsfpmon_started` summary instead.
+  The rate comes from `/interface/ethernet/monitor once`.
+- `nlsfpmon_started` — one summary after the first poll cycle
 
 See `docs/superpowers/specs/2026-05-07-nlsfpmon-design.md`.
 

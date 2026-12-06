@@ -62,6 +62,7 @@ mod tests {
             prev_fcs: Some(0),
             new_fcs: Some(1),
             delta: Some(1),
+            rate: None,
             text: None,
             timestamp: "2026-05-07T00:00:00Z".into(),
         }

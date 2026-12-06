@@ -6,6 +6,11 @@ pub struct PortStats {
     pub name: String,
     pub fcs_error: u64,
     pub running: bool,
+    /// Name matched `sfp_name_prefix`: FCS + link up/down monitoring applies.
+    /// Non-SFP ports are only checked for link speed.
+    pub sfp: bool,
+    /// Negotiated rate as RouterOS reports it (`100Mbps`, `1Gbps`, ...); `None` if down/unknown.
+    pub rate: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -21,6 +26,8 @@ pub struct Event {
     pub new_fcs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delta: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     pub timestamp: String,
@@ -72,6 +79,7 @@ mod tests {
             prev_fcs: Some(12),
             new_fcs: Some(17),
             delta: Some(5),
+            rate: None,
             text: None,
             timestamp: "2026-05-07T11:30:00Z".into(),
         };
@@ -95,6 +103,7 @@ mod tests {
             prev_fcs: None,
             new_fcs: None,
             delta: None,
+            rate: None,
             text: None,
             timestamp: "2026-05-07T11:30:00Z".into(),
         };
@@ -117,6 +126,7 @@ mod tests {
             prev_fcs: None,
             new_fcs: None,
             delta: None,
+            rate: None,
             text: Some("🚀 nlsfpmon started\n...".into()),
             timestamp: "2026-05-07T11:30:00Z".into(),
         };
@@ -126,6 +136,27 @@ mod tests {
         assert_eq!(json["timestamp"], "2026-05-07T11:30:00Z");
         assert!(json.get("switch").is_none());
         assert!(json.get("port").is_none());
+        assert!(json.get("prev_fcs").is_none());
+        assert!(json.get("rate").is_none());
+    }
+
+    #[test]
+    fn speed_low_event_carries_rate_and_text() {
+        let e = Event {
+            event: "port_speed_low",
+            switch: Some("router".into()),
+            port: Some("ether1".into()),
+            prev_fcs: None,
+            new_fcs: None,
+            delta: None,
+            rate: Some("100Mbps".into()),
+            text: Some("🐢 Slow link".into()),
+            timestamp: "2026-12-06T11:30:00Z".into(),
+        };
+        let json = serde_json::to_value(&e).unwrap();
+        assert_eq!(json["event"], "port_speed_low");
+        assert_eq!(json["rate"], "100Mbps");
+        assert_eq!(json["port"], "ether1");
         assert!(json.get("prev_fcs").is_none());
     }
 }

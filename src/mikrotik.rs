@@ -1,6 +1,7 @@
 use crate::types::{PortStats, PortStatsSource};
 use anyhow::{anyhow, Context, Result};
 use mikrotik_rs::{CommandBuilder, Event, MikrotikDevice};
+use std::collections::HashMap;
 
 pub struct MikrotikSource;
 
@@ -14,6 +15,111 @@ impl Default for MikrotikSource {
     fn default() -> Self {
         Self::new()
     }
+}
+
+type Attrs = HashMap<String, Option<String>>;
+
+fn attr<'a>(attrs: &'a Attrs, key: &str) -> Option<&'a str> {
+    attrs.get(key).and_then(|v| v.as_deref())
+}
+
+/// Turn one `/interface/ethernet/print stats-detail` row into a `PortStats`.
+///
+/// Every named port is returned. SFP ports (name starts with `sfp_prefix`) need a
+/// parseable `rx-fcs-error` — without it the row is skipped, as before. Non-SFP ports
+/// are only used for the link-speed check, so a missing FCS counter is recorded as 0.
+fn port_from_print_row(switch_name: &str, attrs: &Attrs, sfp_prefix: &str) -> Option<PortStats> {
+    let name = attr(attrs, "name")?.to_string();
+    let sfp = name.starts_with(sfp_prefix);
+    let raw = attr(attrs, "rx-fcs-error");
+    let fcs = match raw.map(|s| s.parse::<u64>()) {
+        Some(Ok(n)) => n,
+        Some(Err(e)) if sfp => {
+            tracing::warn!(
+                switch = switch_name,
+                port = %name,
+                raw = raw.unwrap_or_default(),
+                error = %e,
+                "rx-fcs-error not parseable; skipping SFP port"
+            );
+            return None;
+        }
+        None if sfp => {
+            tracing::warn!(
+                switch = switch_name,
+                port = %name,
+                "rx-fcs-error attribute missing on stats-detail row; skipping SFP port"
+            );
+            return None;
+        }
+        _ => 0,
+    };
+    let running = attr(attrs, "running")
+        .map(|s| s.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    Some(PortStats {
+        name,
+        fcs_error: fcs,
+        running,
+        sfp,
+        rate: None,
+    })
+}
+
+/// Attach `rate` values from `/interface/ethernet/monitor once` rows to the ports.
+fn apply_rates(switch_name: &str, ports: &mut [PortStats], rates: HashMap<String, String>) {
+    for p in ports.iter_mut() {
+        p.rate = rates.get(&p.name).cloned();
+        if p.running && p.rate.is_none() {
+            tracing::debug!(switch = switch_name, port = %p.name, "running port has no rate in monitor output");
+        }
+    }
+}
+
+async fn fetch_rates(
+    device: &MikrotikDevice,
+    switch_name: &str,
+    running: &[String],
+) -> Result<HashMap<String, String>> {
+    let numbers = running.join(",");
+    let cmd = CommandBuilder::new()
+        .command("/interface/ethernet/monitor")
+        .attribute("numbers", Some(&numbers))
+        .attribute("once", None)
+        .attribute(".proplist", Some("name,status,rate"))
+        .build();
+    let mut rx = device
+        .send_command(cmd)
+        .await
+        .with_context(|| format!("send /interface/ethernet/monitor to {}", switch_name))?;
+    let mut out = HashMap::new();
+    while let Some(event) = rx.recv().await {
+        match event {
+            Event::Reply { response, .. } => {
+                let attrs = &response.attributes;
+                if let (Some(name), Some(rate)) = (attr(attrs, "name"), attr(attrs, "rate")) {
+                    out.insert(name.to_string(), rate.to_string());
+                }
+            }
+            Event::Done { .. } | Event::Empty { .. } => break,
+            Event::Trap { response, .. } => {
+                return Err(anyhow!(
+                    "RouterOS trap from {} (monitor): {}",
+                    switch_name,
+                    response.message
+                ));
+            }
+            Event::Fatal { reason } => {
+                return Err(anyhow!(
+                    "RouterOS fatal from {} (monitor): {}",
+                    switch_name,
+                    reason
+                ));
+            }
+        }
+    }
+    tracing::debug!(switch = switch_name, requested = running.len(), got = out.len(), rates = ?out, "link rates fetched");
+    Ok(out)
 }
 
 #[async_trait::async_trait]
@@ -91,48 +197,11 @@ impl PortStatsSource for MikrotikSource {
         while let Some(event) = rx.recv().await {
             match event {
                 Event::Reply { response, .. } => {
-                    let attrs = &response.attributes;
-                    let name = match attrs.get("name").and_then(|v| v.as_deref()) {
-                        Some(n) => n.to_string(),
-                        None => continue,
-                    };
-                    if !name.starts_with(sfp_prefix) {
-                        continue;
+                    if let Some(ps) =
+                        port_from_print_row(switch_name, &response.attributes, sfp_prefix)
+                    {
+                        out.push(ps);
                     }
-                    let raw = attrs.get("rx-fcs-error").and_then(|v| v.as_deref());
-                    let fcs = match raw {
-                        Some(s) => match s.parse::<u64>() {
-                            Ok(n) => n,
-                            Err(e) => {
-                                tracing::warn!(
-                                    switch = switch_name,
-                                    port = %name,
-                                    raw = s,
-                                    error = %e,
-                                    "rx-fcs-error not parseable; skipping port"
-                                );
-                                continue;
-                            }
-                        },
-                        None => {
-                            tracing::warn!(
-                                switch = switch_name,
-                                port = %name,
-                                "rx-fcs-error attribute missing on stats-detail row; skipping port"
-                            );
-                            continue;
-                        }
-                    };
-                    let running = attrs
-                        .get("running")
-                        .and_then(|v| v.as_deref())
-                        .map(|s| s.eq_ignore_ascii_case("true"))
-                        .unwrap_or(false);
-                    out.push(PortStats {
-                        name,
-                        fcs_error: fcs,
-                        running,
-                    });
                 }
                 Event::Done { .. } | Event::Empty { .. } => break,
                 Event::Trap { response, .. } => {
@@ -147,6 +216,115 @@ impl PortStatsSource for MikrotikSource {
                 }
             }
         }
+
+        let running: Vec<String> = out
+            .iter()
+            .filter(|p| p.running)
+            .map(|p| p.name.clone())
+            .collect();
+        if !running.is_empty() {
+            // A failed rate fetch must not hide FCS/link data: log and continue with unknown rates.
+            match fetch_rates(&device, switch_name, &running).await {
+                Ok(rates) => apply_rates(switch_name, &mut out, rates),
+                Err(e) => {
+                    tracing::warn!(switch = switch_name, error = ?e, "link rate fetch failed; speed check skipped this cycle")
+                }
+            }
+        }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(pairs: &[(&str, &str)]) -> Attrs {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), Some(v.to_string())))
+            .collect()
+    }
+
+    #[test]
+    fn sfp_row_parsed_with_fcs() {
+        let p = port_from_print_row(
+            "sw",
+            &row(&[
+                ("name", "sfp-sfpplus1"),
+                ("rx-fcs-error", "7"),
+                ("running", "true"),
+            ]),
+            "sfp",
+        )
+        .unwrap();
+        assert_eq!(p.name, "sfp-sfpplus1");
+        assert_eq!(p.fcs_error, 7);
+        assert!(p.running);
+        assert!(p.sfp);
+        assert_eq!(p.rate, None);
+    }
+
+    #[test]
+    fn sfp_row_without_fcs_is_skipped() {
+        assert!(
+            port_from_print_row("sw", &row(&[("name", "sfp1"), ("running", "true")]), "sfp")
+                .is_none()
+        );
+        assert!(port_from_print_row(
+            "sw",
+            &row(&[("name", "sfp1"), ("rx-fcs-error", "x"), ("running", "true")]),
+            "sfp"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn copper_row_kept_even_without_fcs() {
+        let p = port_from_print_row(
+            "sw",
+            &row(&[("name", "ether1"), ("running", "true")]),
+            "sfp",
+        )
+        .unwrap();
+        assert_eq!(p.name, "ether1");
+        assert!(!p.sfp);
+        assert!(p.running);
+        assert_eq!(p.fcs_error, 0);
+    }
+
+    #[test]
+    fn row_without_name_is_skipped() {
+        assert!(port_from_print_row("sw", &row(&[("running", "true")]), "sfp").is_none());
+    }
+
+    #[test]
+    fn missing_running_means_down() {
+        let p = port_from_print_row("sw", &row(&[("name", "ether2")]), "sfp").unwrap();
+        assert!(!p.running);
+    }
+
+    #[test]
+    fn rates_applied_by_name() {
+        let mut ports = vec![
+            port_from_print_row(
+                "sw",
+                &row(&[("name", "ether1"), ("running", "true")]),
+                "sfp",
+            )
+            .unwrap(),
+            port_from_print_row(
+                "sw",
+                &row(&[("name", "ether2"), ("running", "false")]),
+                "sfp",
+            )
+            .unwrap(),
+        ];
+        let rates: HashMap<String, String> = [("ether1".to_string(), "100Mbps".to_string())]
+            .into_iter()
+            .collect();
+        apply_rates("sw", &mut ports, rates);
+        assert_eq!(ports[0].rate.as_deref(), Some("100Mbps"));
+        assert_eq!(ports[1].rate, None);
     }
 }

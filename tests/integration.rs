@@ -82,6 +82,7 @@ fn cfg(url: String) -> Config {
         poll_interval_secs: 1,
         sfp_name_prefix: "sfp".into(),
         healthy_after_reconnect_secs: 900,
+        min_link_speed_mbps: 1000,
         switches: vec![SwitchConfig {
             name: "config-name-fallback".into(),
             host: "10.0.0.1".into(),
@@ -97,6 +98,19 @@ fn ps(name: &str, fcs: u64, running: bool) -> PortStats {
         name: name.into(),
         fcs_error: fcs,
         running,
+        sfp: name.starts_with("sfp"),
+        rate: None,
+    }
+}
+
+/// Copper (non-SFP) port with a negotiated rate.
+fn eth(name: &str, running: bool, rate: Option<&str>) -> PortStats {
+    PortStats {
+        name: name.into(),
+        fcs_error: 0,
+        running,
+        sfp: false,
+        rate: rate.map(String::from),
     }
 }
 
@@ -319,7 +333,8 @@ async fn startup_summary_fires_once_after_first_cycle() {
         let result =
             nlsfpmon::monitor::run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
         if !started {
-            let text = nlsfpmon::startup::build_summary_text(&result.switches);
+            let text =
+                nlsfpmon::startup::build_summary_text(&result.switches, cfg.min_link_speed_mbps);
             let event = nlsfpmon::types::Event {
                 event: "nlsfpmon_started",
                 switch: None,
@@ -327,6 +342,7 @@ async fn startup_summary_fires_once_after_first_cycle() {
                 prev_fcs: None,
                 new_fcs: None,
                 delta: None,
+                rate: None,
                 text: Some(text),
                 timestamp: chrono::Utc::now().to_rfc3339(),
             };
@@ -336,5 +352,214 @@ async fn startup_summary_fires_once_after_first_cycle() {
         }
     }
 
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn copper_port_linking_up_slow_fires_speed_low_once_and_no_link_events() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .and(body_partial_json(serde_json::json!({
+            "event": "port_speed_low",
+            "switch": "router",
+            "port": "ether1",
+            "rate": "100Mbps",
+            "text": "🐢 Slow link (< 1Gbps) — router / ether1: 100Mbps"
+        })))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // Copper ports never produce SFP link/FCS events.
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .and(body_partial_json(
+            serde_json::json!({ "event": "port_connected" }),
+        ))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let url = format!("{}/wh", server.uri());
+    let cfg = cfg(url.clone());
+    let webhook = WebhookClient::new(url).unwrap();
+    let source = Arc::new(MockSource::new(
+        "router",
+        vec![
+            vec![eth("ether1", false, None)],
+            vec![eth("ether1", true, Some("100Mbps"))], // fires
+            vec![eth("ether1", true, Some("100Mbps"))], // already reported
+        ],
+    ));
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    let mut total = 0;
+    for _ in 0..3 {
+        total += run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock)
+            .await
+            .fires;
+    }
+    assert_eq!(total, 1);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn slow_at_startup_is_baseline_then_relink_slow_fires() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .and(body_partial_json(serde_json::json!({
+            "event": "port_speed_low",
+            "port": "ether1",
+            "rate": "10Mbps"
+        })))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let url = format!("{}/wh", server.uri());
+    let cfg = cfg(url.clone());
+    let webhook = WebhookClient::new(url).unwrap();
+    let source = Arc::new(MockSource::new(
+        "router",
+        vec![
+            vec![eth("ether1", true, Some("100Mbps"))], // baseline: no alert
+            vec![eth("ether1", true, Some("100Mbps"))],
+            vec![eth("ether1", false, None)],          // re-arm
+            vec![eth("ether1", true, Some("10Mbps"))], // fires
+        ],
+    ));
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    for _ in 0..4 {
+        run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
+    }
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn fast_link_never_fires_and_rate_drop_fires() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .and(body_partial_json(serde_json::json!({
+            "event": "port_speed_low",
+            "port": "sfp-sfpplus1",
+            "rate": "100Mbps"
+        })))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let url = format!("{}/wh", server.uri());
+    let cfg = cfg(url.clone());
+    let webhook = WebhookClient::new(url).unwrap();
+    let sfp = |rate: &str| PortStats {
+        name: "sfp-sfpplus1".into(),
+        fcs_error: 0,
+        running: true,
+        sfp: true,
+        rate: Some(rate.into()),
+    };
+    let source = Arc::new(MockSource::new(
+        "sw",
+        vec![
+            vec![sfp("10Gbps"), eth("ether2", true, Some("1Gbps"))],
+            vec![sfp("10Gbps"), eth("ether2", true, Some("2.5Gbps"))],
+            vec![sfp("100Mbps"), eth("ether2", true, Some("1Gbps"))], // SFP drops: fires
+        ],
+    ));
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    for _ in 0..3 {
+        run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
+    }
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn speed_alert_retried_after_webhook_5xx() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .and(body_partial_json(
+            serde_json::json!({ "event": "port_speed_low" }),
+        ))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .and(body_partial_json(
+            serde_json::json!({ "event": "port_speed_low" }),
+        ))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let url = format!("{}/wh", server.uri());
+    let cfg = cfg(url.clone());
+    let webhook = WebhookClient::new(url).unwrap();
+    let source = Arc::new(MockSource::new(
+        "router",
+        vec![
+            vec![eth("ether1", false, None)],
+            vec![eth("ether1", true, Some("100Mbps"))], // 503: not committed
+            vec![eth("ether1", true, Some("100Mbps"))], // retried: 200
+            vec![eth("ether1", true, Some("100Mbps"))], // nothing more
+        ],
+    ));
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    let mut total = 0;
+    for _ in 0..4 {
+        total += run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock)
+            .await
+            .fires;
+    }
+    assert_eq!(total, 1);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn slow_port_with_unknown_rate_on_first_cycle_still_alerts_later() {
+    // Rate fetch failed on the very first cycle (port not in startup summary).
+    // When the rate shows up later as slow, the alert must fire — no silent baseline.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .and(body_partial_json(serde_json::json!({
+            "event": "port_speed_low",
+            "port": "ether1",
+            "rate": "100Mbps"
+        })))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let url = format!("{}/wh", server.uri());
+    let cfg = cfg(url.clone());
+    let webhook = WebhookClient::new(url).unwrap();
+    let source = Arc::new(MockSource::new(
+        "router",
+        vec![
+            vec![eth("ether1", true, None)],            // rate unknown at startup
+            vec![eth("ether1", true, Some("100Mbps"))], // must fire
+            vec![eth("ether1", true, Some("100Mbps"))],
+        ],
+    ));
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    for _ in 0..3 {
+        run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
+    }
     server.verify().await;
 }
