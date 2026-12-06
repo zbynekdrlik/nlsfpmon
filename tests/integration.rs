@@ -527,3 +527,39 @@ async fn speed_alert_retried_after_webhook_5xx() {
     assert_eq!(total, 1);
     server.verify().await;
 }
+
+#[tokio::test]
+async fn slow_port_with_unknown_rate_on_first_cycle_still_alerts_later() {
+    // Rate fetch failed on the very first cycle (port not in startup summary).
+    // When the rate shows up later as slow, the alert must fire — no silent baseline.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .and(body_partial_json(serde_json::json!({
+            "event": "port_speed_low",
+            "port": "ether1",
+            "rate": "100Mbps"
+        })))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let url = format!("{}/wh", server.uri());
+    let cfg = cfg(url.clone());
+    let webhook = WebhookClient::new(url).unwrap();
+    let source = Arc::new(MockSource::new(
+        "router",
+        vec![
+            vec![eth("ether1", true, None)],            // rate unknown at startup
+            vec![eth("ether1", true, Some("100Mbps"))], // must fire
+            vec![eth("ether1", true, Some("100Mbps"))],
+        ],
+    ));
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    for _ in 0..3 {
+        run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
+    }
+    server.verify().await;
+}
