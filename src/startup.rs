@@ -91,6 +91,40 @@ pub fn build_summary_text(switches: &[SwitchObservation], min_link_speed_mbps: u
     out.trim_end().to_string()
 }
 
+/// The `nlsfpmon_started` message, built ONCE from the first cycle (the cycle whose slow
+/// ports are baselined) and resent unchanged if posting fails, so a retry never drops a
+/// baselined port or lists a port that already got its own alert.
+#[derive(Debug, Default)]
+pub struct StartupSummary {
+    text: Option<String>,
+    sent: bool,
+}
+
+impl StartupSummary {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Text to post after this cycle, or `None` once sent.
+    pub fn pending(
+        &mut self,
+        switches: &[SwitchObservation],
+        min_link_speed_mbps: u64,
+    ) -> Option<String> {
+        if self.sent {
+            return None;
+        }
+        let text = self
+            .text
+            .get_or_insert_with(|| build_summary_text(switches, min_link_speed_mbps));
+        Some(text.clone())
+    }
+
+    pub fn mark_sent(&mut self) {
+        self.sent = true;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,5 +329,30 @@ mod tests {
         let text = build_summary_text(&switches, 1000);
         assert!(!text.contains("slow"), "{}", text);
         assert!(!text.contains("🐢"), "{}", text);
+    }
+
+    #[test]
+    fn startup_summary_text_frozen_from_first_cycle_until_sent() {
+        let mut first_sw = copper("ether1", true, Some("100Mbps"));
+        first_sw.name = "ether1".into();
+        let cycle0 = vec![obs("router", true, None, vec![first_sw])];
+        // Later cycle: rate unknown, different port slow.
+        let cycle1 = vec![obs(
+            "router",
+            true,
+            None,
+            vec![
+                copper("ether1", true, None),
+                copper("ether2", true, Some("10Mbps")),
+            ],
+        )];
+        let mut s = StartupSummary::new();
+        let t0 = s.pending(&cycle0, 1000).expect("text on first cycle");
+        assert!(t0.contains("router / ether1: 100Mbps"), "{}", t0);
+        // Post failed (5xx): retry must resend the cycle-0 text, not a rebuilt one.
+        let t1 = s.pending(&cycle1, 1000).expect("still pending");
+        assert_eq!(t0, t1);
+        s.mark_sent();
+        assert!(s.pending(&cycle1, 1000).is_none());
     }
 }

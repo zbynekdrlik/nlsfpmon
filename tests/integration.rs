@@ -563,3 +563,188 @@ async fn slow_port_with_unknown_rate_on_first_cycle_still_alerts_later() {
     }
     server.verify().await;
 }
+
+/// Source scripted per cycle: identity result and poll result (None = poll error).
+struct ScriptedSource {
+    identities: Mutex<Vec<Option<String>>>,
+    polls: Mutex<Vec<Option<Vec<PortStats>>>>,
+}
+
+impl ScriptedSource {
+    fn new(identities: Vec<Option<&str>>, polls: Vec<Option<Vec<PortStats>>>) -> Self {
+        Self {
+            identities: Mutex::new(
+                identities
+                    .into_iter()
+                    .map(|i| i.map(String::from))
+                    .collect(),
+            ),
+            polls: Mutex::new(polls),
+        }
+    }
+}
+
+#[async_trait]
+impl PortStatsSource for ScriptedSource {
+    async fn fetch_identity(
+        &self,
+        _host: &str,
+        _port: u16,
+        _username: &str,
+        _password: &str,
+    ) -> anyhow::Result<String> {
+        match self.identities.lock().unwrap().remove(0) {
+            Some(id) => Ok(id),
+            None => Err(anyhow::anyhow!("identity timeout")),
+        }
+    }
+
+    async fn poll(
+        &self,
+        _switch_name: &str,
+        _host: &str,
+        _port: u16,
+        _username: &str,
+        _password: &str,
+        _sfp_prefix: &str,
+    ) -> anyhow::Result<Vec<PortStats>> {
+        match self.polls.lock().unwrap().remove(0) {
+            Some(p) => Ok(p),
+            None => Err(anyhow::anyhow!("connect timeout")),
+        }
+    }
+}
+
+#[tokio::test]
+async fn identity_lookup_failure_does_not_cause_spurious_speed_alert() {
+    // Port slow since startup (baselined). One identity failure must not make it look new.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .and(body_partial_json(
+            serde_json::json!({ "event": "port_speed_low" }),
+        ))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let url = format!("{}/wh", server.uri());
+    let cfg = cfg(url.clone());
+    let webhook = WebhookClient::new(url).unwrap();
+    let slow = || Some(vec![eth("ether1", true, Some("100Mbps"))]);
+    let source = Arc::new(ScriptedSource::new(
+        vec![Some("router"), None, Some("router")],
+        vec![slow(), slow(), slow()],
+    ));
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    for _ in 0..3 {
+        run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
+    }
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn switch_unreachable_at_startup_then_slow_port_alerts() {
+    // Not in the startup summary (unreachable), so the slow port must alert once reachable.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .and(body_partial_json(serde_json::json!({
+            "event": "port_speed_low",
+            "port": "ether1"
+        })))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let url = format!("{}/wh", server.uri());
+    let cfg = cfg(url.clone());
+    let webhook = WebhookClient::new(url).unwrap();
+    let source = Arc::new(ScriptedSource::new(
+        vec![Some("router"), Some("router"), Some("router")],
+        vec![
+            None,
+            Some(vec![eth("ether1", true, Some("100Mbps"))]),
+            Some(vec![eth("ether1", true, Some("100Mbps"))]),
+        ],
+    ));
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    for _ in 0..3 {
+        run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
+    }
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn sfp_slow_link_up_fires_connected_and_speed_low_same_cycle() {
+    let server = MockServer::start().await;
+    for event in ["port_connected", "port_speed_low"] {
+        Mock::given(method("POST"))
+            .and(path("/wh"))
+            .and(body_partial_json(serde_json::json!({
+                "event": event,
+                "port": "sfp1"
+            })))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let url = format!("{}/wh", server.uri());
+    let cfg = cfg(url.clone());
+    let webhook = WebhookClient::new(url).unwrap();
+    let mut up = ps("sfp1", 0, true);
+    up.rate = Some("100Mbps".into());
+    let source = Arc::new(MockSource::new(
+        "sw",
+        vec![vec![ps("sfp1", 0, false)], vec![up.clone()], vec![up]],
+    ));
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    let mut total = 0;
+    for _ in 0..3 {
+        total += run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock)
+            .await
+            .fires;
+    }
+    assert_eq!(total, 2);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn identity_lookup_failure_does_not_cause_spurious_sfp_events() {
+    let server = MockServer::start().await;
+    for event in ["port_connected", "port_disconnected", "port_speed_low"] {
+        Mock::given(method("POST"))
+            .and(path("/wh"))
+            .and(body_partial_json(serde_json::json!({ "event": event })))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+    }
+
+    let url = format!("{}/wh", server.uri());
+    let cfg = cfg(url.clone());
+    let webhook = WebhookClient::new(url).unwrap();
+    let up = || {
+        let mut p = ps("sfp1", 0, true);
+        p.rate = Some("100Mbps".into());
+        Some(vec![p])
+    };
+    let source = Arc::new(ScriptedSource::new(
+        vec![Some("sw"), None, Some("sw")],
+        vec![up(), up(), up()],
+    ));
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    for _ in 0..3 {
+        run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
+    }
+    server.verify().await;
+}

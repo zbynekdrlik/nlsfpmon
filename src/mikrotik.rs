@@ -1,13 +1,44 @@
 use crate::types::{PortStats, PortStatsSource};
 use anyhow::{anyhow, Context, Result};
 use mikrotik_rs::{CommandBuilder, Event, MikrotikDevice};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 
-pub struct MikrotikSource;
+pub struct MikrotikSource {
+    /// (switch, port) already warned about as "running but no rate" — warn once until a rate
+    /// shows up again, instead of every poll.
+    rate_missing_warned: Mutex<HashSet<(String, String)>>,
+}
 
 impl MikrotikSource {
     pub fn new() -> Self {
-        Self
+        Self {
+            rate_missing_warned: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// Ports that newly lack a rate (returned for warning); ports that got a rate again are
+    /// forgotten so a later loss warns again.
+    fn newly_missing(
+        &self,
+        switch_name: &str,
+        running: &[String],
+        rates: &HashMap<String, String>,
+    ) -> Vec<String> {
+        let mut warned = self
+            .rate_missing_warned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for name in running {
+            let k = (switch_name.to_string(), name.clone());
+            if rates.contains_key(name) {
+                warned.remove(&k);
+            } else if warned.insert(k) {
+                out.push(name.clone());
+            }
+        }
+        out
     }
 }
 
@@ -225,7 +256,19 @@ impl PortStatsSource for MikrotikSource {
         if !running.is_empty() {
             // A failed rate fetch must not hide FCS/link data: log and continue with unknown rates.
             match fetch_rates(&device, switch_name, &running).await {
-                Ok(rates) => apply_rates(switch_name, &mut out, rates),
+                Ok(rates) => {
+                    let missing = self.newly_missing(switch_name, &running, &rates);
+                    if !missing.is_empty() {
+                        tracing::warn!(
+                            switch = switch_name,
+                            requested = running.len(),
+                            got = rates.len(),
+                            missing = ?missing,
+                            "monitor returned no rate for running ports; slow-link check blind for them"
+                        );
+                    }
+                    apply_rates(switch_name, &mut out, rates)
+                }
                 Err(e) => {
                     tracing::warn!(switch = switch_name, error = ?e, "link rate fetch failed; speed check skipped this cycle")
                 }
@@ -326,5 +369,26 @@ mod tests {
         apply_rates("sw", &mut ports, rates);
         assert_eq!(ports[0].rate.as_deref(), Some("100Mbps"));
         assert_eq!(ports[1].rate, None);
+    }
+
+    #[test]
+    fn missing_rate_warned_once_until_it_returns() {
+        let src = MikrotikSource::new();
+        let running = vec!["ether1".to_string(), "ether2".to_string()];
+        let only1: HashMap<String, String> = [("ether1".to_string(), "1Gbps".to_string())]
+            .into_iter()
+            .collect();
+        let both: HashMap<String, String> = [
+            ("ether1".to_string(), "1Gbps".to_string()),
+            ("ether2".to_string(), "1Gbps".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(src.newly_missing("sw", &running, &only1), vec!["ether2"]);
+        assert!(src.newly_missing("sw", &running, &only1).is_empty());
+        assert!(src.newly_missing("sw", &running, &both).is_empty());
+        assert_eq!(src.newly_missing("sw", &running, &only1), vec!["ether2"]);
+        // Same port name on another switch is tracked separately.
+        assert_eq!(src.newly_missing("sw2", &running, &only1), vec!["ether2"]);
     }
 }

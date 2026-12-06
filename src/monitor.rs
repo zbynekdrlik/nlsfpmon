@@ -52,8 +52,13 @@ pub struct CycleResult {
     pub switches: Vec<SwitchObservation>,
 }
 
+/// Per-port state, keyed by (config switch name, port name). The config name is stable;
+/// the RouterOS identity can fall back to the config name on a failed lookup, which would
+/// otherwise make every port look new (and fire spurious alerts).
 pub struct State {
     inner: HashMap<(String, String), PortState>,
+    /// (switch, port, raw rate) already warned about as unparseable (warn once, not every poll).
+    warned_rates: std::collections::HashSet<(String, String, String)>,
     /// Completed poll cycles. Only cycle 0 (covered by the startup summary) may silently
     /// baseline a slow port; afterwards an unseen slow port alerts.
     cycles_completed: u64,
@@ -63,6 +68,7 @@ impl State {
     pub fn new() -> Self {
         Self {
             inner: HashMap::new(),
+            warned_rates: std::collections::HashSet::new(),
             cycles_completed: 0,
         }
     }
@@ -189,11 +195,29 @@ pub async fn run_cycle(
             ports: stats.clone(),
         });
         for ps in stats {
+            // Order matters: process_sfp_port writes back a copy of the whole PortState it
+            // read first; process_speed re-reads afterwards and only changes `speed_low`.
             if ps.sfp {
-                fires +=
-                    process_sfp_port(&identity, &ps, state, webhook, clock, healthy_after).await;
+                fires += process_sfp_port(
+                    &sw.name,
+                    &identity,
+                    &ps,
+                    state,
+                    webhook,
+                    clock,
+                    healthy_after,
+                )
+                .await;
             }
-            fires += process_speed(&identity, &ps, state, webhook, cfg.min_link_speed_mbps).await;
+            fires += process_speed(
+                &sw.name,
+                &identity,
+                &ps,
+                state,
+                webhook,
+                cfg.min_link_speed_mbps,
+            )
+            .await;
         }
     }
     state.cycles_completed += 1;
@@ -205,18 +229,26 @@ pub async fn run_cycle(
 
 /// Slow-link check for one port (any port, SFP or not). Returns 1 if an alert was posted.
 async fn process_speed(
+    key: &str,
     identity: &str,
     ps: &crate::types::PortStats,
     state: &mut State,
     webhook: &WebhookClient,
     min_mbps: u64,
 ) -> usize {
-    let mut cur = state.get(identity, &ps.name);
+    let mut cur = state.get(key, &ps.name);
     let rate_mbps = match ps.rate.as_deref() {
         Some(raw) => {
             let parsed = crate::speed::parse_rate_mbps(raw);
             if parsed.is_none() {
-                tracing::warn!(switch = %identity, port = %ps.name, raw, "unparseable link rate; speed check skipped");
+                if state
+                    .warned_rates
+                    .insert((key.to_string(), ps.name.clone(), raw.to_string()))
+                {
+                    tracing::warn!(switch = %identity, port = %ps.name, raw, "unparseable link rate; speed check skipped");
+                } else {
+                    tracing::debug!(switch = %identity, port = %ps.name, raw, "unparseable link rate; speed check skipped");
+                }
             }
             parsed
         }
@@ -269,12 +301,13 @@ async fn process_speed(
         }
     }
     cur.speed_low = decision.next_low;
-    state.set(identity, &ps.name, cur);
+    state.set(key, &ps.name, cur);
     fired
 }
 
 /// Existing SFP logic: link up/down, FCS growth, healthy-after-reconnect. Returns 1 if posted.
 async fn process_sfp_port(
+    key: &str,
     identity: &str,
     ps: &crate::types::PortStats,
     state: &mut State,
@@ -284,7 +317,7 @@ async fn process_sfp_port(
 ) -> usize {
     let identity = identity.to_string();
     let mut fires = 0;
-    let prev = state.get(&identity, &ps.name);
+    let prev = state.get(key, &ps.name);
     let now = clock.now();
     let evt = pick_event(&prev, ps.running, ps.fcs_error, healthy_after, now);
 
@@ -377,7 +410,7 @@ async fn process_sfp_port(
             }
             CycleEvent::None => {}
         }
-        state.set(&identity, &ps.name, next);
+        state.set(key, &ps.name, next);
     }
     fires
 }
@@ -394,14 +427,12 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         healthy_after_reconnect_secs = cfg.healthy_after_reconnect_secs,
         "starting monitor"
     );
-    let mut started = false;
+    let mut summary = crate::startup::StartupSummary::new();
     loop {
         let result = run_cycle(&cfg, &mut state, source.clone(), &webhook, clock.as_ref()).await;
         tracing::debug!(fires = result.fires, "cycle complete");
 
-        if !started {
-            let text =
-                crate::startup::build_summary_text(&result.switches, cfg.min_link_speed_mbps);
+        if let Some(text) = summary.pending(&result.switches, cfg.min_link_speed_mbps) {
             let event = Event {
                 event: "nlsfpmon_started",
                 switch: None,
@@ -415,7 +446,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             };
             match webhook.post(&event).await {
                 Ok(_) => {
-                    started = true;
+                    summary.mark_sent();
                     tracing::info!("startup summary posted");
                 }
                 Err(e) => {
