@@ -57,8 +57,8 @@ pub struct CycleResult {
 /// otherwise make every port look new (and fire spurious alerts).
 pub struct State {
     inner: HashMap<(String, String), PortState>,
-    /// Raw rate strings already warned about as unparseable (warn once, not every poll).
-    warned_rates: std::collections::HashSet<String>,
+    /// (switch, port, raw rate) already warned about as unparseable (warn once, not every poll).
+    warned_rates: std::collections::HashSet<(String, String, String)>,
     /// Completed poll cycles. Only cycle 0 (covered by the startup summary) may silently
     /// baseline a slow port; afterwards an unseen slow port alerts.
     cycles_completed: u64,
@@ -241,7 +241,10 @@ async fn process_speed(
         Some(raw) => {
             let parsed = crate::speed::parse_rate_mbps(raw);
             if parsed.is_none() {
-                if state.warned_rates.insert(raw.to_string()) {
+                if state
+                    .warned_rates
+                    .insert((key.to_string(), ps.name.clone(), raw.to_string()))
+                {
                     tracing::warn!(switch = %identity, port = %ps.name, raw, "unparseable link rate; speed check skipped");
                 } else {
                     tracing::debug!(switch = %identity, port = %ps.name, raw, "unparseable link rate; speed check skipped");

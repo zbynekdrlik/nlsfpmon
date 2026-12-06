@@ -715,3 +715,36 @@ async fn sfp_slow_link_up_fires_connected_and_speed_low_same_cycle() {
     assert_eq!(total, 2);
     server.verify().await;
 }
+
+#[tokio::test]
+async fn identity_lookup_failure_does_not_cause_spurious_sfp_events() {
+    let server = MockServer::start().await;
+    for event in ["port_connected", "port_disconnected", "port_speed_low"] {
+        Mock::given(method("POST"))
+            .and(path("/wh"))
+            .and(body_partial_json(serde_json::json!({ "event": event })))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+    }
+
+    let url = format!("{}/wh", server.uri());
+    let cfg = cfg(url.clone());
+    let webhook = WebhookClient::new(url).unwrap();
+    let up = || {
+        let mut p = ps("sfp1", 0, true);
+        p.rate = Some("100Mbps".into());
+        Some(vec![p])
+    };
+    let source = Arc::new(ScriptedSource::new(
+        vec![Some("sw"), None, Some("sw")],
+        vec![up(), up(), up()],
+    ));
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    for _ in 0..3 {
+        run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
+    }
+    server.verify().await;
+}
