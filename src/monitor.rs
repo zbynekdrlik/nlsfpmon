@@ -54,12 +54,16 @@ pub struct CycleResult {
 
 pub struct State {
     inner: HashMap<(String, String), PortState>,
+    /// Completed poll cycles. Only cycle 0 (covered by the startup summary) may silently
+    /// baseline a slow port; afterwards an unseen slow port alerts.
+    cycles_completed: u64,
 }
 
 impl State {
     pub fn new() -> Self {
         Self {
             inner: HashMap::new(),
+            cycles_completed: 0,
         }
     }
 
@@ -192,6 +196,7 @@ pub async fn run_cycle(
             fires += process_speed(&identity, &ps, state, webhook, cfg.min_link_speed_mbps).await;
         }
     }
+    state.cycles_completed += 1;
     CycleResult {
         fires,
         switches: observations,
@@ -217,7 +222,14 @@ async fn process_speed(
         }
         None => None,
     };
-    let decision = crate::speed::decide_speed(cur.speed_low, ps.running, rate_mbps, min_mbps);
+    // After the first cycle, a port never classified (rate was unknown, or its switch was
+    // unreachable at startup) is NOT in the startup summary — treat it as "was fine" so a
+    // slow rate alerts instead of being baselined silently.
+    let prev_low = match cur.speed_low {
+        None if state.cycles_completed > 0 => Some(false),
+        other => other,
+    };
+    let decision = crate::speed::decide_speed(prev_low, ps.running, rate_mbps, min_mbps);
     if decision.next_low != cur.speed_low {
         tracing::info!(
             switch = %identity,
