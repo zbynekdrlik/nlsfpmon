@@ -187,18 +187,31 @@ fn apply_rates(switch_name: &str, ports: &mut [PortStats], rates: HashMap<String
     }
 }
 
+/// `/interface/ethernet/monitor numbers=<running> once` — `once` makes it a one-shot
+/// command; without it `monitor` streams forever.
+fn monitor_command(running: &[String]) -> mikrotik_rs::Command {
+    CommandBuilder::new()
+        .command("/interface/ethernet/monitor")
+        .attribute("numbers", Some(&running.join(",")))
+        .attribute("once", None)
+        .attribute(".proplist", Some("name,status,rate"))
+        .build()
+}
+
+/// `/interface/ethernet/print stats-detail` — `stats-detail` carries `rx-fcs-error`.
+fn ethernet_print_command() -> mikrotik_rs::Command {
+    CommandBuilder::new()
+        .command("/interface/ethernet/print")
+        .attribute("stats-detail", None)
+        .build()
+}
+
 async fn fetch_rates(
     device: &MikrotikDevice,
     switch_name: &str,
     running: &[String],
 ) -> Result<HashMap<String, String>> {
-    let numbers = running.join(",");
-    let cmd = CommandBuilder::new()
-        .command("/interface/ethernet/monitor")
-        .attribute("numbers", Some(&numbers))
-        .attribute("once", None)
-        .attribute(".proplist", Some("name,status,rate"))
-        .build();
+    let cmd = monitor_command(running);
     let mut rx = device
         .send_command(cmd)
         .await
@@ -256,10 +269,7 @@ impl PortStatsSource for MikrotikSource {
             .await
             .with_context(|| format!("connect {} ({})", switch_name, addr))?;
 
-        let cmd = CommandBuilder::new()
-            .command("/interface/ethernet/print")
-            .attribute("stats-detail", None)
-            .build();
+        let cmd = ethernet_print_command();
 
         let mut rx = device.send_command(cmd).await.with_context(|| {
             format!(
@@ -539,5 +549,49 @@ mod tests {
         assert!(err.contains("ended without !done"), "{}", err);
         assert!(err.contains("router"), "{}", err);
         assert!(err.contains("16 rows"), "{}", err);
+    }
+
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    // #10: mikrotik-rs 0.10 drops `attribute(key, None)`; without `=once=` monitor never ends.
+    #[test]
+    fn monitor_command_is_one_shot() {
+        let cmd = monitor_command(&["ether1".to_string(), "sfp-sfpplus1".to_string()]);
+        let data = cmd.data();
+        assert!(contains(data, b"/interface/ethernet/monitor"));
+        assert!(contains(data, b"=numbers=ether1,sfp-sfpplus1"));
+        assert!(
+            contains(data, b"=once="),
+            "{:?}",
+            String::from_utf8_lossy(data)
+        );
+    }
+
+    #[test]
+    fn ethernet_print_requests_stats_detail() {
+        let data = ethernet_print_command().data().to_vec();
+        assert!(
+            contains(&data, b"=stats-detail="),
+            "{:?}",
+            String::from_utf8_lossy(&data)
+        );
+    }
+
+    // #10: a command whose reply never ends must not block the monitor forever.
+    #[tokio::test(start_paused = true)]
+    async fn collect_rows_times_out_on_a_reply_that_never_ends() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(reply(1)).unwrap();
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            collect_rows(&mut rx, "sw", "monitor"),
+        )
+        .await
+        .expect("collect_rows must give up on its own before 120 s");
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("no !done within"), "{}", err);
+        drop(tx);
     }
 }
