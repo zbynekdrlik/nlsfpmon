@@ -11,6 +11,8 @@ pub struct PortStats {
     pub sfp: bool,
     /// Negotiated rate as RouterOS reports it (`100Mbps`, `1Gbps`, ...); `None` if down/unknown.
     pub rate: Option<String>,
+    /// Non-local MACs learned on this port (bridge host table), upper case, deduplicated.
+    pub macs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -28,6 +30,12 @@ pub struct Event {
     pub delta: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate: Option<String>,
+    /// Expected rate for `port_speed_low` (e.g. `2.5Gbps`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected: Option<String>,
+    /// Name of the expected device / port rule, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     pub timestamp: String,
@@ -80,6 +88,8 @@ mod tests {
             new_fcs: Some(17),
             delta: Some(5),
             rate: None,
+            expected: None,
+            device: None,
             text: None,
             timestamp: "2026-05-07T11:30:00Z".into(),
         };
@@ -104,6 +114,8 @@ mod tests {
             new_fcs: None,
             delta: None,
             rate: None,
+            expected: None,
+            device: None,
             text: None,
             timestamp: "2026-05-07T11:30:00Z".into(),
         };
@@ -127,6 +139,8 @@ mod tests {
             new_fcs: None,
             delta: None,
             rate: None,
+            expected: None,
+            device: None,
             text: Some("🚀 nlsfpmon started\n...".into()),
             timestamp: "2026-05-07T11:30:00Z".into(),
         };
@@ -150,6 +164,8 @@ mod tests {
             new_fcs: None,
             delta: None,
             rate: Some("100Mbps".into()),
+            expected: None,
+            device: None,
             text: Some("🐢 Slow link".into()),
             timestamp: "2026-12-06T11:30:00Z".into(),
         };

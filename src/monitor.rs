@@ -35,11 +35,17 @@ pub struct PortState {
     pub healthy_reported: bool,
     /// Link-speed alert state (see `speed::decide_speed`). Tracked for every port.
     pub speed_low: Option<bool>,
+    /// Expectation last resolved from a device (MAC) rule during the current link-up. Reused
+    /// while the port has no learned MAC (bridge host aging of a quiet device), so the
+    /// expectation does not flap to the default. Cleared when the port goes down.
+    pub device_expectation: Option<crate::speed::Expectation>,
 }
 
 /// What we saw on one switch during one cycle. Used by monitor::run to build the startup summary.
 #[derive(Debug, Clone)]
 pub struct SwitchObservation {
+    /// Switch `name` from the config (key for expected-speed port rules).
+    pub config_name: String,
     pub display_name: String,
     pub reachable: bool,
     pub error: Option<String>,
@@ -180,6 +186,7 @@ pub async fn run_cycle(
             Err(e) => {
                 tracing::warn!(switch = %identity, error = %e, "poll failed, skipping switch this cycle");
                 observations.push(SwitchObservation {
+                    config_name: sw.name.clone(),
                     display_name: identity.clone(),
                     reachable: false,
                     error: Some(format!("{}", e)),
@@ -189,6 +196,7 @@ pub async fn run_cycle(
             }
         };
         observations.push(SwitchObservation {
+            config_name: sw.name.clone(),
             display_name: identity.clone(),
             reachable: true,
             error: None,
@@ -209,15 +217,7 @@ pub async fn run_cycle(
                 )
                 .await;
             }
-            fires += process_speed(
-                &sw.name,
-                &identity,
-                &ps,
-                state,
-                webhook,
-                cfg.min_link_speed_mbps,
-            )
-            .await;
+            fires += process_speed(&sw.name, &identity, &ps, state, webhook, cfg).await;
         }
     }
     state.cycles_completed += 1;
@@ -234,9 +234,25 @@ async fn process_speed(
     ps: &crate::types::PortStats,
     state: &mut State,
     webhook: &WebhookClient,
-    min_mbps: u64,
+    cfg: &Config,
 ) -> usize {
     let mut cur = state.get(key, &ps.name);
+    let resolved = crate::speed::resolve_expected(cfg, key, &ps.name, &ps.macs);
+    let expectation = match (&resolved.source, &cur.device_expectation) {
+        (crate::speed::ExpectationSource::Device, _) => resolved,
+        (_, Some(remembered)) if ps.running && ps.macs.is_empty() => remembered.clone(),
+        _ => resolved,
+    };
+    cur.device_expectation = if !ps.running {
+        None
+    } else if expectation.source == crate::speed::ExpectationSource::Device {
+        Some(expectation.clone())
+    } else if ps.macs.is_empty() {
+        cur.device_expectation.clone()
+    } else {
+        None
+    };
+    let min_mbps = expectation.mbps;
     let rate_mbps = match ps.rate.as_deref() {
         Some(raw) => {
             let parsed = crate::speed::parse_rate_mbps(raw);
@@ -268,7 +284,10 @@ async fn process_speed(
             port = %ps.name,
             running = ps.running,
             rate = ?ps.rate,
-            min_mbps,
+            expected_mbps = min_mbps,
+            expected_name = ?expectation.name,
+            expected_source = ?expectation.source,
+            macs = ?ps.macs,
             prev_low = ?cur.speed_low,
             next_low = ?decision.next_low,
             fire = decision.fire,
@@ -286,9 +305,15 @@ async fn process_speed(
             new_fcs: None,
             delta: None,
             text: Some(crate::speed::alert_text(
-                identity, &ps.name, &rate, min_mbps,
+                identity,
+                &ps.name,
+                expectation.name.as_deref(),
+                &rate,
+                min_mbps,
             )),
             rate: Some(rate),
+            expected: Some(crate::speed::format_mbps(min_mbps)),
+            device: expectation.name.clone(),
             timestamp: Utc::now().to_rfc3339(),
         };
         match webhook.post(&event).await {
@@ -332,6 +357,8 @@ async fn process_sfp_port(
             new_fcs: None,
             delta: None,
             rate: None,
+            expected: None,
+            device: None,
             text: None,
             timestamp: Utc::now().to_rfc3339(),
         }),
@@ -343,6 +370,8 @@ async fn process_sfp_port(
             new_fcs: None,
             delta: None,
             rate: None,
+            expected: None,
+            device: None,
             text: None,
             timestamp: Utc::now().to_rfc3339(),
         }),
@@ -358,6 +387,8 @@ async fn process_sfp_port(
             new_fcs: Some(*n),
             delta: Some(*d),
             rate: None,
+            expected: None,
+            device: None,
             text: None,
             timestamp: Utc::now().to_rfc3339(),
         }),
@@ -369,6 +400,8 @@ async fn process_sfp_port(
             new_fcs: None,
             delta: None,
             rate: None,
+            expected: None,
+            device: None,
             text: None,
             timestamp: Utc::now().to_rfc3339(),
         }),
@@ -432,7 +465,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         let result = run_cycle(&cfg, &mut state, source.clone(), &webhook, clock.as_ref()).await;
         tracing::debug!(fires = result.fires, "cycle complete");
 
-        if let Some(text) = summary.pending(&result.switches, cfg.min_link_speed_mbps) {
+        if let Some(text) = summary.pending(&result.switches, &cfg) {
             let event = Event {
                 event: "nlsfpmon_started",
                 switch: None,
@@ -441,6 +474,8 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                 new_fcs: None,
                 delta: None,
                 rate: None,
+                expected: None,
+                device: None,
                 text: Some(text),
                 timestamp: Utc::now().to_rfc3339(),
             };
@@ -569,6 +604,7 @@ mod tests {
             link_up_at: Some(start),
             healthy_reported: false,
             speed_low: None,
+            device_expectation: None,
         };
         let evt = pick_event(
             &prev,
@@ -589,6 +625,7 @@ mod tests {
             link_up_at: Some(start),
             healthy_reported: false,
             speed_low: None,
+            device_expectation: None,
         };
         let evt = pick_event(
             &prev,
@@ -609,6 +646,7 @@ mod tests {
             link_up_at: Some(start),
             healthy_reported: true,
             speed_low: None,
+            device_expectation: None,
         };
         let evt = pick_event(
             &prev,
@@ -629,6 +667,7 @@ mod tests {
             link_up_at: None,
             healthy_reported: false,
             speed_low: None,
+            device_expectation: None,
         };
         let evt = pick_event(&prev, true, 0, Duration::from_secs(900), t0());
         assert_eq!(evt, CycleEvent::None);
@@ -644,6 +683,7 @@ mod tests {
             link_up_at: Some(start),
             healthy_reported: false,
             speed_low: None,
+            device_expectation: None,
         };
         let evt = pick_event(
             &prev,

@@ -83,6 +83,7 @@ fn cfg(url: String) -> Config {
         sfp_name_prefix: "sfp".into(),
         healthy_after_reconnect_secs: 900,
         min_link_speed_mbps: 1000,
+        expected_speeds: Default::default(),
         switches: vec![SwitchConfig {
             name: "config-name-fallback".into(),
             host: "10.0.0.1".into(),
@@ -100,6 +101,7 @@ fn ps(name: &str, fcs: u64, running: bool) -> PortStats {
         running,
         sfp: name.starts_with("sfp"),
         rate: None,
+        macs: Vec::new(),
     }
 }
 
@@ -111,6 +113,7 @@ fn eth(name: &str, running: bool, rate: Option<&str>) -> PortStats {
         running,
         sfp: false,
         rate: rate.map(String::from),
+        macs: Vec::new(),
     }
 }
 
@@ -333,8 +336,7 @@ async fn startup_summary_fires_once_after_first_cycle() {
         let result =
             nlsfpmon::monitor::run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
         if !started {
-            let text =
-                nlsfpmon::startup::build_summary_text(&result.switches, cfg.min_link_speed_mbps);
+            let text = nlsfpmon::startup::build_summary_text(&result.switches, &cfg);
             let event = nlsfpmon::types::Event {
                 event: "nlsfpmon_started",
                 switch: None,
@@ -343,6 +345,8 @@ async fn startup_summary_fires_once_after_first_cycle() {
                 new_fcs: None,
                 delta: None,
                 rate: None,
+                expected: None,
+                device: None,
                 text: Some(text),
                 timestamp: chrono::Utc::now().to_rfc3339(),
             };
@@ -365,7 +369,8 @@ async fn copper_port_linking_up_slow_fires_speed_low_once_and_no_link_events() {
             "switch": "router",
             "port": "ether1",
             "rate": "100Mbps",
-            "text": "🐢 Slow link (< 1Gbps) — router / ether1: 100Mbps"
+            "text": "🐢 Slow link — router / ether1: 100Mbps, expected 1Gbps",
+            "expected": "1Gbps"
         })))
         .respond_with(ResponseTemplate::new(200))
         .expect(1)
@@ -464,6 +469,7 @@ async fn fast_link_never_fires_and_rate_drop_fires() {
         running: true,
         sfp: true,
         rate: Some(rate.into()),
+        macs: Vec::new(),
     };
     let source = Arc::new(MockSource::new(
         "sw",
@@ -740,6 +746,193 @@ async fn identity_lookup_failure_does_not_cause_spurious_sfp_events() {
     let source = Arc::new(ScriptedSource::new(
         vec![Some("sw"), None, Some("sw")],
         vec![up(), up(), up()],
+    ));
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    for _ in 0..3 {
+        run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
+    }
+    server.verify().await;
+}
+
+fn cfg_with_expectations(url: String) -> Config {
+    let mut c = cfg(url);
+    let yaml = r#"
+devices:
+  "AA:AA:AA:AA:AA:25": { mbps: 2500, name: stream-snv }
+  "AA:AA:AA:AA:AA:10": { mbps: 100, name: dante-card }
+ports:
+  - { switch: config-name-fallback, port: sfp-sfpplus1, mbps: 10000, name: trunk }
+"#;
+    c.expected_speeds = serde_yaml::from_str(yaml).unwrap();
+    c
+}
+
+fn dev(name: &str, running: bool, rate: Option<&str>, macs: &[&str]) -> PortStats {
+    let mut p = eth(name, running, rate);
+    p.macs = macs.iter().map(|m| m.to_string()).collect();
+    p
+}
+
+#[tokio::test]
+async fn device_expected_2_5g_linking_at_1g_fires_with_expectation() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .and(body_partial_json(serde_json::json!({
+            "event": "port_speed_low",
+            "port": "ether4",
+            "rate": "1Gbps",
+            "expected": "2.5Gbps",
+            "device": "stream-snv",
+            "text": "🐢 Slow link — sw / ether4 (stream-snv): 1Gbps, expected 2.5Gbps"
+        })))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let url = format!("{}/wh", server.uri());
+    let cfg = cfg_with_expectations(url.clone());
+    let webhook = WebhookClient::new(url).unwrap();
+    let m = ["AA:AA:AA:AA:AA:25"];
+    let source = Arc::new(MockSource::new(
+        "sw",
+        vec![
+            vec![dev("ether4", true, Some("2.5Gbps"), &m)], // fine
+            vec![dev("ether4", false, None, &[])],
+            vec![dev("ether4", true, Some("1Gbps"), &m)], // fires
+            vec![dev("ether4", true, Some("1Gbps"), &m)],
+        ],
+    ));
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    for _ in 0..4 {
+        run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
+    }
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn allowed_100m_device_never_fires_even_when_mac_ages_out() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .and(body_partial_json(
+            serde_json::json!({ "event": "port_speed_low" }),
+        ))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let url = format!("{}/wh", server.uri());
+    let cfg = cfg_with_expectations(url.clone());
+    let webhook = WebhookClient::new(url).unwrap();
+    let m = ["AA:AA:AA:AA:AA:10"];
+    let source = Arc::new(MockSource::new(
+        "router",
+        vec![
+            vec![dev("ether5", false, None, &[])],
+            vec![dev("ether5", true, Some("100Mbps"), &m)], // allowed
+            vec![dev("ether5", true, Some("100Mbps"), &[])], // MAC aged out: keep 100M expectation
+            vec![dev("ether5", true, Some("100Mbps"), &m)],
+            vec![dev("ether5", false, None, &[])],
+            vec![dev("ether5", true, Some("100Mbps"), &m)], // moved/replugged: still allowed
+        ],
+    ));
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    for _ in 0..6 {
+        run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
+    }
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn slow_device_alert_not_repeated_when_mac_ages_out_and_returns() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .and(body_partial_json(
+            serde_json::json!({ "event": "port_speed_low" }),
+        ))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let url = format!("{}/wh", server.uri());
+    let cfg = cfg_with_expectations(url.clone());
+    let webhook = WebhookClient::new(url).unwrap();
+    let m = ["AA:AA:AA:AA:AA:25"];
+    let source = Arc::new(MockSource::new(
+        "sw",
+        vec![
+            vec![dev("ether1", false, None, &[])],
+            vec![dev("ether1", true, Some("1Gbps"), &m)], // fires (expected 2.5G)
+            vec![dev("ether1", true, Some("1Gbps"), &[])], // aged out: stays slow, no flap
+            vec![dev("ether1", true, Some("1Gbps"), &m)], // back: no second alert
+        ],
+    ));
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    for _ in 0..4 {
+        run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
+    }
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn trunk_port_rule_10g_linking_at_1g_fires() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .and(body_partial_json(serde_json::json!({
+            "event": "port_speed_low",
+            "port": "sfp-sfpplus1",
+            "expected": "10Gbps",
+            "device": "trunk"
+        })))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .and(body_partial_json(
+            serde_json::json!({ "event": "port_connected" }),
+        ))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .and(body_partial_json(
+            serde_json::json!({ "event": "port_disconnected" }),
+        ))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+
+    let url = format!("{}/wh", server.uri());
+    let cfg = cfg_with_expectations(url.clone());
+    let webhook = WebhookClient::new(url).unwrap();
+    let trunk = |running: bool, rate: Option<&str>| PortStats {
+        name: "sfp-sfpplus1".into(),
+        fcs_error: 0,
+        running,
+        sfp: true,
+        rate: rate.map(String::from),
+        macs: vec!["01:01:01:01:01:01".into(), "02:02:02:02:02:02".into()],
+    };
+    let source = Arc::new(MockSource::new(
+        "sw",
+        vec![
+            vec![trunk(true, Some("10Gbps"))],
+            vec![trunk(false, None)],
+            vec![trunk(true, Some("1Gbps"))], // fires
+        ],
     ));
     let clock = MockClock::new(Instant::now());
     let mut state = State::new();

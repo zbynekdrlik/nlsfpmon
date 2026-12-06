@@ -1,13 +1,15 @@
+use crate::config::Config;
 use crate::monitor::SwitchObservation;
-use crate::speed::{format_mbps, parse_rate_mbps};
+use crate::speed::{format_mbps, parse_rate_mbps, resolve_expected};
 use std::fmt::Write;
 
 /// Build the multi-line Discord text for an `nlsfpmon_started` event.
 ///
 /// Reachable switches listed first with `🟢` and per-SFP-port up/down status, then
-/// every running port (any type) negotiated below `min_link_speed_mbps`, then
+/// every running port (any type) negotiated below its expected speed (see
+/// `speed::resolve_expected`), then
 /// unreachable switches with `⚠️ ... UNREACHABLE` and the captured error.
-pub fn build_summary_text(switches: &[SwitchObservation], min_link_speed_mbps: u64) -> String {
+pub fn build_summary_text(switches: &[SwitchObservation], cfg: &Config) -> String {
     let total_switches = switches.len();
     let unreachable: Vec<&SwitchObservation> = switches.iter().filter(|s| !s.reachable).collect();
     let total_unreachable = unreachable.len();
@@ -23,7 +25,8 @@ pub fn build_summary_text(switches: &[SwitchObservation], min_link_speed_mbps: u
         .flat_map(|s| s.ports.iter())
         .filter(|p| p.sfp && !p.running)
         .count();
-    let slow: Vec<(&str, &str, &str)> = switches
+    // (switch, port, device/rule name, rate, expected)
+    let slow: Vec<(&str, &str, Option<String>, &str, u64)> = switches
         .iter()
         .filter(|s| s.reachable)
         .flat_map(|s| s.ports.iter().map(move |p| (s, p)))
@@ -31,7 +34,14 @@ pub fn build_summary_text(switches: &[SwitchObservation], min_link_speed_mbps: u
         .filter_map(|(s, p)| {
             let raw = p.rate.as_deref()?;
             let mbps = parse_rate_mbps(raw)?;
-            (mbps < min_link_speed_mbps).then_some((s.display_name.as_str(), p.name.as_str(), raw))
+            let exp = resolve_expected(cfg, &s.config_name, &p.name, &p.macs);
+            (mbps < exp.mbps).then_some((
+                s.display_name.as_str(),
+                p.name.as_str(),
+                exp.name,
+                raw,
+                exp.mbps,
+            ))
         })
         .collect();
 
@@ -70,13 +80,21 @@ pub fn build_summary_text(switches: &[SwitchObservation], min_link_speed_mbps: u
         let _ = writeln!(out);
     }
     if !slow.is_empty() {
-        let _ = writeln!(
-            out,
-            "🐢 Slow links (< {})",
-            format_mbps(min_link_speed_mbps)
-        );
-        for (sw, port, rate) in &slow {
-            let _ = writeln!(out, "   {} / {}: {}", sw, port, rate);
+        let _ = writeln!(out, "🐢 Slow links (below expected speed)");
+        for (sw, port, name, rate, exp) in &slow {
+            let dev = name
+                .as_deref()
+                .map(|n| format!(" ({})", n))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "   {} / {}{}: {}, expected {}",
+                sw,
+                port,
+                dev,
+                rate,
+                format_mbps(*exp)
+            );
         }
         let _ = writeln!(out);
     }
@@ -106,17 +124,13 @@ impl StartupSummary {
     }
 
     /// Text to post after this cycle, or `None` once sent.
-    pub fn pending(
-        &mut self,
-        switches: &[SwitchObservation],
-        min_link_speed_mbps: u64,
-    ) -> Option<String> {
+    pub fn pending(&mut self, switches: &[SwitchObservation], cfg: &Config) -> Option<String> {
         if self.sent {
             return None;
         }
         let text = self
             .text
-            .get_or_insert_with(|| build_summary_text(switches, min_link_speed_mbps));
+            .get_or_insert_with(|| build_summary_text(switches, cfg));
         Some(text.clone())
     }
 
@@ -130,6 +144,20 @@ mod tests {
     use super::*;
     use crate::types::PortStats;
 
+    fn cfg_yaml(extra: &str) -> Config {
+        let yaml = format!(
+            "webhook_url: \"https://example.com/wh\"\n{}switches:\n  - {{ name: router, host: 10.0.0.1, username: a, password: b }}\n  - {{ name: stage, host: 10.0.0.2, username: a, password: b }}\n",
+            extra
+        );
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut f, yaml.as_bytes()).unwrap();
+        Config::load(f.path()).unwrap()
+    }
+
+    fn cfg() -> Config {
+        cfg_yaml("")
+    }
+
     fn ps(name: &str, running: bool, fcs: u64) -> PortStats {
         PortStats {
             name: name.into(),
@@ -137,6 +165,7 @@ mod tests {
             running,
             sfp: true,
             rate: None,
+            macs: Vec::new(),
         }
     }
 
@@ -147,6 +176,7 @@ mod tests {
             running,
             sfp: false,
             rate: rate.map(String::from),
+            macs: Vec::new(),
         }
     }
 
@@ -157,6 +187,7 @@ mod tests {
         ports: Vec<PortStats>,
     ) -> SwitchObservation {
         SwitchObservation {
+            config_name: display.into(),
             display_name: display.into(),
             reachable,
             error: error.map(String::from),
@@ -180,7 +211,7 @@ mod tests {
                 vec![ps("sfp1", true, 0), ps("sfp2", true, 0)],
             ),
         ];
-        let text = build_summary_text(&switches, 1000);
+        let text = build_summary_text(&switches, &cfg());
         assert!(text.starts_with("🚀 nlsfpmon started"));
         assert!(text.contains("2 switches"));
         assert!(text.contains("4 SFP ports up"));
@@ -199,7 +230,7 @@ mod tests {
             None,
             vec![ps("sfp1", true, 0), ps("sfp2", false, 0)],
         )];
-        let text = build_summary_text(&switches, 1000);
+        let text = build_summary_text(&switches, &cfg());
         assert!(text.contains("1 SFP ports up · 1 down"));
         assert!(text.contains("✅ sfp1 (fcs=0)"));
         assert!(text.contains("❌ sfp2 DOWN"));
@@ -211,7 +242,7 @@ mod tests {
             obs("foh1", true, None, vec![ps("sfp1", true, 0)]),
             obs("stage", false, Some("connect timeout"), vec![]),
         ];
-        let text = build_summary_text(&switches, 1000);
+        let text = build_summary_text(&switches, &cfg());
         assert!(text.contains("2 switches"));
         assert!(text.contains("1 SFP ports up"));
         assert!(text.contains("1 switch UNREACHABLE"));
@@ -229,7 +260,7 @@ mod tests {
             obs("foh1", false, Some("connect timeout"), vec![]),
             obs("stage", false, Some("auth failed"), vec![]),
         ];
-        let text = build_summary_text(&switches, 1000);
+        let text = build_summary_text(&switches, &cfg());
         assert!(text.contains("0 SFP ports up"));
         assert!(text.contains("2 switch UNREACHABLE"));
         assert!(text.contains("⚠️ foh1 UNREACHABLE"));
@@ -241,7 +272,7 @@ mod tests {
     #[test]
     fn summary_reachable_no_ports() {
         let switches = vec![obs("foh1", true, None, vec![])];
-        let text = build_summary_text(&switches, 1000);
+        let text = build_summary_text(&switches, &cfg());
         assert!(text.contains("🟢 foh1"));
         assert!(text.contains("(no SFP ports matched prefix)"));
         assert!(text.contains("0 SFP ports up"));
@@ -275,7 +306,7 @@ mod tests {
             obs("c", false, Some("err"), vec![]),
             obs("d", false, Some("err"), vec![]),
         ];
-        let text = build_summary_text(&switches, 1000);
+        let text = build_summary_text(&switches, &cfg());
         assert!(text.contains("4 switches"));
         assert!(text.contains("6 SFP ports up"));
         assert!(text.contains("2 down"));
@@ -305,13 +336,25 @@ mod tests {
                 vec![copper("ether5", true, Some("10Mbps"))],
             ),
         ];
-        let text = build_summary_text(&switches, 1000);
+        let text = build_summary_text(&switches, &cfg());
         assert!(text.contains("1 SFP ports up"), "{}", text);
         assert!(!text.contains(" down"), "{}", text);
         assert!(text.contains("2 slow links"), "{}", text);
-        assert!(text.contains("🐢 Slow links (< 1Gbps)"), "{}", text);
-        assert!(text.contains("router / ether1: 100Mbps"), "{}", text);
-        assert!(text.contains("stage / ether5: 10Mbps"), "{}", text);
+        assert!(
+            text.contains("🐢 Slow links (below expected speed)"),
+            "{}",
+            text
+        );
+        assert!(
+            text.contains("router / ether1: 100Mbps, expected 1Gbps"),
+            "{}",
+            text
+        );
+        assert!(
+            text.contains("stage / ether5: 10Mbps, expected 1Gbps"),
+            "{}",
+            text
+        );
         assert!(!text.contains("ether2"), "{}", text);
         assert!(!text.contains("ether3"), "{}", text);
         // copper ports are not listed as SFP ports
@@ -326,7 +369,7 @@ mod tests {
             None,
             vec![copper("ether1", true, Some("1Gbps"))],
         )];
-        let text = build_summary_text(&switches, 1000);
+        let text = build_summary_text(&switches, &cfg());
         assert!(!text.contains("slow"), "{}", text);
         assert!(!text.contains("🐢"), "{}", text);
     }
@@ -347,12 +390,50 @@ mod tests {
             ],
         )];
         let mut s = StartupSummary::new();
-        let t0 = s.pending(&cycle0, 1000).expect("text on first cycle");
+        let t0 = s.pending(&cycle0, &cfg()).expect("text on first cycle");
         assert!(t0.contains("router / ether1: 100Mbps"), "{}", t0);
         // Post failed (5xx): retry must resend the cycle-0 text, not a rebuilt one.
-        let t1 = s.pending(&cycle1, 1000).expect("still pending");
+        let t1 = s.pending(&cycle1, &cfg()).expect("still pending");
         assert_eq!(t0, t1);
         s.mark_sent();
-        assert!(s.pending(&cycle1, 1000).is_none());
+        assert!(s.pending(&cycle1, &cfg()).is_none());
+    }
+
+    #[test]
+    fn summary_uses_device_and_port_expectations() {
+        let cfg = cfg_yaml(
+            "expected_speeds:\n  devices:\n    \"AA:AA:AA:AA:AA:01\": { mbps: 100, name: dante100 }\n    \"AA:AA:AA:AA:AA:02\": { mbps: 2500, name: stream }\n  ports:\n    - { switch: router, port: sfp-sfpplus1, mbps: 10000, name: trunk }\n",
+        );
+        let with_mac = |name: &str, rate: &str, mac: &str| {
+            let mut p = copper(name, true, Some(rate));
+            p.macs = vec![mac.to_string()];
+            p
+        };
+        let mut trunk = ps("sfp-sfpplus1", true, 0);
+        trunk.rate = Some("1Gbps".into());
+        trunk.macs = vec!["01:01:01:01:01:01".into(), "02:02:02:02:02:02".into()];
+        let switches = vec![obs(
+            "router",
+            true,
+            None,
+            vec![
+                with_mac("ether2", "100Mbps", "AA:AA:AA:AA:AA:01"), // allowed 100M
+                with_mac("ether3", "1Gbps", "AA:AA:AA:AA:AA:02"),   // 2.5G device at 1G
+                trunk,                                              // 10G trunk at 1G
+            ],
+        )];
+        let text = build_summary_text(&switches, &cfg);
+        assert!(text.contains("2 slow links"), "{}", text);
+        assert!(!text.contains("ether2"), "{}", text);
+        assert!(
+            text.contains("router / ether3 (stream): 1Gbps, expected 2.5Gbps"),
+            "{}",
+            text
+        );
+        assert!(
+            text.contains("router / sfp-sfpplus1 (trunk): 1Gbps, expected 10Gbps"),
+            "{}",
+            text
+        );
     }
 }
