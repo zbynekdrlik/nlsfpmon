@@ -5,6 +5,13 @@ set -euo pipefail
 # Assumes binary at /tmp/nlsfpmon and config at /tmp/config.yaml.
 
 USER=nlsfpmon
+
+# Never overwrite the live config with an empty/invalid one (issue #7: a missing
+# NLSFPMON_CONFIG_YAML secret wiped /etc/nlsfpmon/config.yaml and stopped the service).
+if [ ! -s /tmp/config.yaml ] || ! grep -q '^webhook_url:' /tmp/config.yaml || ! grep -q '^switches:' /tmp/config.yaml; then
+    echo "ERROR: /tmp/config.yaml is empty or missing webhook_url/switches; refusing to install" >&2
+    exit 1
+fi
 SERVICE=/etc/systemd/system/nlsfpmon.service
 
 if ! id -u "$USER" >/dev/null 2>&1; then
