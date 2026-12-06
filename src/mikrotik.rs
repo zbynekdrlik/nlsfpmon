@@ -205,9 +205,25 @@ fn apply_rates(switch_name: &str, ports: &mut [PortStats], rates: HashMap<String
     }
 }
 
-/// TCP connect + API login.
+/// Upper bound for TCP connect + API login (normally milliseconds on the LAN).
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// TCP connect + API login, bounded by `CONNECT_TIMEOUT` so a device that accepts the
+/// connection but never answers `/login` cannot stall the monitor loop.
 async fn connect_device(addr: &str, username: &str, password: &str) -> Result<MikrotikDevice> {
-    Ok(MikrotikDevice::connect(addr, username, Some(password)).await?)
+    match tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        MikrotikDevice::connect(addr, username, Some(password)),
+    )
+    .await
+    {
+        Ok(res) => Ok(res?),
+        Err(_) => Err(anyhow!(
+            "{}: no login answer within {:?}",
+            addr,
+            CONNECT_TIMEOUT
+        )),
+    }
 }
 
 /// `/interface/ethernet/monitor numbers=<running> once` — `once` makes it a one-shot
@@ -635,7 +651,7 @@ mod tests {
         )
         .await
         .expect("connect_device must give up on its own before 120 s");
-        let err = format!("{:#}", res.err().expect("must be an error"));
+        let err = format!("{:#}", res.expect_err("must be an error"));
         assert!(err.contains("no login answer within"), "{}", err);
     }
 }
