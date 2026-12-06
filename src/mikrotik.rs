@@ -53,6 +53,11 @@ impl Default for MikrotikSource {
 
 type Attrs = HashMap<String, Option<String>>;
 
+/// Upper bound for one command's complete reply. RouterOS answers these one-shot
+/// commands in milliseconds; this only turns a stuck command into an error so one
+/// device cannot stall the monitor loop.
+const REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Collect every reply row of one command until `!done` / `!empty`.
 /// `!trap` / `!fatal` are errors naming `what` on `switch_name`.
 async fn collect_rows(
@@ -61,8 +66,21 @@ async fn collect_rows(
     what: &str,
 ) -> Result<Vec<Attrs>> {
     let mut rows = Vec::new();
+    let deadline = tokio::time::Instant::now() + REPLY_TIMEOUT;
     loop {
-        match rx.recv().await {
+        let next = match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(next) => next,
+            Err(_) => {
+                return Err(anyhow!(
+                    "RouterOS reply from {} ({}) had no !done within {:?} ({} rows so far)",
+                    switch_name,
+                    what,
+                    REPLY_TIMEOUT,
+                    rows.len()
+                ));
+            }
+        };
+        match next {
             Some(Event::Reply { response, .. }) => rows.push(response.attributes),
             Some(Event::Done { .. }) | Some(Event::Empty { .. }) => return Ok(rows),
             Some(Event::Trap { response, .. }) => {
@@ -193,7 +211,7 @@ fn monitor_command(running: &[String]) -> mikrotik_rs::Command {
     CommandBuilder::new()
         .command("/interface/ethernet/monitor")
         .attribute("numbers", Some(&running.join(",")))
-        .attribute("once", None)
+        .flag("once")
         .attribute(".proplist", Some("name,status,rate"))
         .build()
 }
@@ -202,7 +220,7 @@ fn monitor_command(running: &[String]) -> mikrotik_rs::Command {
 fn ethernet_print_command() -> mikrotik_rs::Command {
     CommandBuilder::new()
         .command("/interface/ethernet/print")
-        .attribute("stats-detail", None)
+        .flag("stats-detail")
         .build()
 }
 
