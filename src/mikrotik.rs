@@ -53,6 +53,64 @@ impl Default for MikrotikSource {
 
 type Attrs = HashMap<String, Option<String>>;
 
+/// Upper bound for one command's complete reply. RouterOS answers these one-shot
+/// commands in milliseconds; this only turns a stuck command into an error so one
+/// device cannot stall the monitor loop.
+const REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Collect every reply row of one command until `!done` / `!empty`.
+/// `!trap` / `!fatal` are errors naming `what` on `switch_name`.
+async fn collect_rows(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Event>,
+    switch_name: &str,
+    what: &str,
+) -> Result<Vec<Attrs>> {
+    let mut rows = Vec::new();
+    let deadline = tokio::time::Instant::now() + REPLY_TIMEOUT;
+    loop {
+        let next = match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(next) => next,
+            Err(_) => {
+                return Err(anyhow!(
+                    "RouterOS reply from {} ({}) had no !done within {:?} ({} rows so far)",
+                    switch_name,
+                    what,
+                    REPLY_TIMEOUT,
+                    rows.len()
+                ));
+            }
+        };
+        match next {
+            Some(Event::Reply { response, .. }) => rows.push(response.attributes),
+            Some(Event::Done { .. }) | Some(Event::Empty { .. }) => return Ok(rows),
+            Some(Event::Trap { response, .. }) => {
+                return Err(anyhow!(
+                    "RouterOS trap from {} ({}): {}",
+                    switch_name,
+                    what,
+                    response.message
+                ));
+            }
+            Some(Event::Fatal { reason }) => {
+                return Err(anyhow!(
+                    "RouterOS fatal from {} ({}): {}",
+                    switch_name,
+                    what,
+                    reason
+                ));
+            }
+            None => {
+                return Err(anyhow!(
+                    "RouterOS reply from {} ({}) ended without !done after {} rows (command cancelled or connection lost)",
+                    switch_name,
+                    what,
+                    rows.len()
+                ));
+            }
+        }
+    }
+}
+
 fn attr<'a>(attrs: &'a Attrs, key: &str) -> Option<&'a str> {
     attrs.get(key).and_then(|v| v.as_deref())
 }
@@ -134,28 +192,7 @@ async fn fetch_bridge_hosts(device: &MikrotikDevice, switch_name: &str) -> Resul
         .send_command(cmd)
         .await
         .with_context(|| format!("send /interface/bridge/host/print to {}", switch_name))?;
-    let mut rows = Vec::new();
-    while let Some(event) = rx.recv().await {
-        match event {
-            Event::Reply { response, .. } => rows.push(response.attributes),
-            Event::Done { .. } | Event::Empty { .. } => break,
-            Event::Trap { response, .. } => {
-                return Err(anyhow!(
-                    "RouterOS trap from {} (bridge host): {}",
-                    switch_name,
-                    response.message
-                ));
-            }
-            Event::Fatal { reason } => {
-                return Err(anyhow!(
-                    "RouterOS fatal from {} (bridge host): {}",
-                    switch_name,
-                    reason
-                ));
-            }
-        }
-    }
-    Ok(rows)
+    collect_rows(&mut rx, switch_name, "bridge host").await
 }
 
 /// Attach `rate` values from `/interface/ethernet/monitor once` rows to the ports.
@@ -168,46 +205,60 @@ fn apply_rates(switch_name: &str, ports: &mut [PortStats], rates: HashMap<String
     }
 }
 
+/// Upper bound for TCP connect + API login (normally milliseconds on the LAN).
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// TCP connect + API login, bounded by `CONNECT_TIMEOUT` so a device that accepts the
+/// connection but never answers `/login` cannot stall the monitor loop.
+async fn connect_device(addr: &str, username: &str, password: &str) -> Result<MikrotikDevice> {
+    match tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        MikrotikDevice::connect(addr, username, Some(password)),
+    )
+    .await
+    {
+        Ok(res) => Ok(res?),
+        Err(_) => Err(anyhow!(
+            "{}: no login answer within {:?}",
+            addr,
+            CONNECT_TIMEOUT
+        )),
+    }
+}
+
+/// `/interface/ethernet/monitor numbers=<running> once` — `once` makes it a one-shot
+/// command; without it `monitor` streams forever.
+fn monitor_command(running: &[String]) -> mikrotik_rs::Command {
+    CommandBuilder::new()
+        .command("/interface/ethernet/monitor")
+        .attribute("numbers", Some(&running.join(",")))
+        .flag("once")
+        .attribute(".proplist", Some("name,status,rate"))
+        .build()
+}
+
+/// `/interface/ethernet/print stats-detail` — `stats-detail` carries `rx-fcs-error`.
+fn ethernet_print_command() -> mikrotik_rs::Command {
+    CommandBuilder::new()
+        .command("/interface/ethernet/print")
+        .flag("stats-detail")
+        .build()
+}
+
 async fn fetch_rates(
     device: &MikrotikDevice,
     switch_name: &str,
     running: &[String],
 ) -> Result<HashMap<String, String>> {
-    let numbers = running.join(",");
-    let cmd = CommandBuilder::new()
-        .command("/interface/ethernet/monitor")
-        .attribute("numbers", Some(&numbers))
-        .attribute("once", None)
-        .attribute(".proplist", Some("name,status,rate"))
-        .build();
+    let cmd = monitor_command(running);
     let mut rx = device
         .send_command(cmd)
         .await
         .with_context(|| format!("send /interface/ethernet/monitor to {}", switch_name))?;
     let mut out = HashMap::new();
-    while let Some(event) = rx.recv().await {
-        match event {
-            Event::Reply { response, .. } => {
-                let attrs = &response.attributes;
-                if let (Some(name), Some(rate)) = (attr(attrs, "name"), attr(attrs, "rate")) {
-                    out.insert(name.to_string(), rate.to_string());
-                }
-            }
-            Event::Done { .. } | Event::Empty { .. } => break,
-            Event::Trap { response, .. } => {
-                return Err(anyhow!(
-                    "RouterOS trap from {} (monitor): {}",
-                    switch_name,
-                    response.message
-                ));
-            }
-            Event::Fatal { reason } => {
-                return Err(anyhow!(
-                    "RouterOS fatal from {} (monitor): {}",
-                    switch_name,
-                    reason
-                ));
-            }
+    for attrs in collect_rows(&mut rx, switch_name, "monitor").await? {
+        if let (Some(name), Some(rate)) = (attr(&attrs, "name"), attr(&attrs, "rate")) {
+            out.insert(name.to_string(), rate.to_string());
         }
     }
     tracing::debug!(switch = switch_name, requested = running.len(), got = out.len(), rates = ?out, "link rates fetched");
@@ -224,7 +275,7 @@ impl PortStatsSource for MikrotikSource {
         password: &str,
     ) -> Result<String> {
         let addr = format!("{}:{}", host, port);
-        let device = MikrotikDevice::connect(addr.as_str(), username, Some(password))
+        let device = connect_device(&addr, username, password)
             .await
             .with_context(|| format!("connect for identity ({})", addr))?;
 
@@ -236,26 +287,10 @@ impl PortStatsSource for MikrotikSource {
             .await
             .with_context(|| format!("send /system/identity/print to {}", addr))?;
 
-        while let Some(event) = rx.recv().await {
-            match event {
-                Event::Reply { response, .. } => {
-                    if let Some(name) = response.attributes.get("name").and_then(|v| v.as_deref()) {
-                        return Ok(name.to_string());
-                    }
-                }
-                Event::Done { .. } | Event::Empty { .. } => break,
-                Event::Trap { response, .. } => {
-                    return Err(anyhow!(
-                        "RouterOS trap fetching identity: {}",
-                        response.message
-                    ));
-                }
-                Event::Fatal { reason } => {
-                    return Err(anyhow!("RouterOS fatal fetching identity: {}", reason));
-                }
-            }
-        }
-        Err(anyhow!("/system/identity/print returned no name attribute"))
+        let rows = collect_rows(&mut rx, &addr, "identity").await?;
+        rows.iter()
+            .find_map(|r| attr(r, "name").map(str::to_string))
+            .ok_or_else(|| anyhow!("/system/identity/print returned no name attribute"))
     }
 
     async fn poll(
@@ -269,14 +304,11 @@ impl PortStatsSource for MikrotikSource {
     ) -> Result<Vec<PortStats>> {
         let addr = format!("{}:{}", host, port);
 
-        let device = MikrotikDevice::connect(addr.as_str(), username, Some(password))
+        let device = connect_device(&addr, username, password)
             .await
             .with_context(|| format!("connect {} ({})", switch_name, addr))?;
 
-        let cmd = CommandBuilder::new()
-            .command("/interface/ethernet/print")
-            .attribute("stats-detail", None)
-            .build();
+        let cmd = ethernet_print_command();
 
         let mut rx = device.send_command(cmd).await.with_context(|| {
             format!(
@@ -286,26 +318,9 @@ impl PortStatsSource for MikrotikSource {
         })?;
 
         let mut out = Vec::new();
-        while let Some(event) = rx.recv().await {
-            match event {
-                Event::Reply { response, .. } => {
-                    if let Some(ps) =
-                        port_from_print_row(switch_name, &response.attributes, sfp_prefix)
-                    {
-                        out.push(ps);
-                    }
-                }
-                Event::Done { .. } | Event::Empty { .. } => break,
-                Event::Trap { response, .. } => {
-                    return Err(anyhow!(
-                        "RouterOS trap from {}: {}",
-                        switch_name,
-                        response.message
-                    ));
-                }
-                Event::Fatal { reason } => {
-                    return Err(anyhow!("RouterOS fatal from {}: {}", switch_name, reason));
-                }
+        for attrs in collect_rows(&mut rx, switch_name, "ethernet print").await? {
+            if let Some(ps) = port_from_print_row(switch_name, &attrs, sfp_prefix) {
+                out.push(ps);
             }
         }
 
@@ -521,5 +536,122 @@ mod tests {
         assert_eq!(m["ether1"], vec!["AA:AA:AA:AA:AA:01"]);
         assert_eq!(m["sfp1"], vec!["BB:BB:BB:BB:BB:02", "CC:CC:CC:CC:CC:03"]);
         assert_eq!(m.len(), 2);
+    }
+
+    fn reply(i: usize) -> Event {
+        let tag = mikrotik_rs::Tag::from_raw(7);
+        let mut attributes = HashMap::new();
+        attributes.insert(
+            "mac-address".to_string(),
+            Some(format!("02:00:00:00:00:{:02X}", i)),
+        );
+        Event::Reply {
+            tag,
+            response: mikrotik_rs::ReplyResponse {
+                tag,
+                attributes,
+                attributes_raw: Default::default(),
+            },
+        }
+    }
+
+    // #10: every row up to !done is returned. (The 16-row cut-off itself lived in
+    // mikrotik-tokio 0.2; the unbounded receiver type of 0.10 is what rules it out.)
+    #[tokio::test]
+    async fn collect_rows_returns_every_row_until_done() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for i in 0..121 {
+            tx.send(reply(i)).unwrap();
+        }
+        tx.send(Event::Done {
+            tag: mikrotik_rs::Tag::from_raw(7),
+        })
+        .unwrap();
+        let rows = collect_rows(&mut rx, "router", "bridge host")
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 121);
+    }
+
+    // #10: a reply stream that ends without !done (library cancelled the command, connection
+    // lost) is a truncated answer — it must be an error, never partial rows.
+    #[tokio::test]
+    async fn collect_rows_errors_when_stream_ends_without_done() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for i in 0..16 {
+            tx.send(reply(i)).unwrap();
+        }
+        drop(tx);
+        let err = collect_rows(&mut rx, "router", "bridge host")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ended without !done"), "{}", err);
+        assert!(err.contains("router"), "{}", err);
+        assert!(err.contains("16 rows"), "{}", err);
+    }
+
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    // #10: mikrotik-rs 0.10 drops `attribute(key, None)`; without `=once=` monitor never ends.
+    #[test]
+    fn monitor_command_is_one_shot() {
+        let cmd = monitor_command(&["ether1".to_string(), "sfp-sfpplus1".to_string()]);
+        let data = cmd.data();
+        assert!(contains(data, b"/interface/ethernet/monitor"));
+        assert!(contains(data, b"=numbers=ether1,sfp-sfpplus1"));
+        assert!(
+            contains(data, b"=once="),
+            "{:?}",
+            String::from_utf8_lossy(data)
+        );
+    }
+
+    #[test]
+    fn ethernet_print_requests_stats_detail() {
+        let data = ethernet_print_command().data().to_vec();
+        assert!(
+            contains(&data, b"=stats-detail="),
+            "{:?}",
+            String::from_utf8_lossy(&data)
+        );
+    }
+
+    // #10: a command whose reply never ends must not block the monitor forever.
+    #[tokio::test(start_paused = true)]
+    async fn collect_rows_times_out_on_a_reply_that_never_ends() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(reply(1)).unwrap();
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            collect_rows(&mut rx, "sw", "monitor"),
+        )
+        .await
+        .expect("collect_rows must give up on its own before 120 s");
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("no !done within"), "{}", err);
+        drop(tx);
+    }
+
+    // A device that accepts TCP but never answers /login must not stall the monitor.
+    #[tokio::test(start_paused = true)]
+    async fn connect_times_out_when_login_never_answers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let _hold = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+            drop(sock);
+        });
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            connect_device(&addr, "u", "p"),
+        )
+        .await
+        .expect("connect_device must give up on its own before 120 s");
+        let err = format!("{:#}", res.expect_err("must be an error"));
+        assert!(err.contains("no login answer within"), "{}", err);
     }
 }

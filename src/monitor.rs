@@ -175,7 +175,7 @@ pub async fn run_cycle(
         {
             Ok(id) => id,
             Err(e) => {
-                tracing::warn!(switch = %sw.name, error = %e, "identity fetch failed; using config name");
+                tracing::warn!(switch = %sw.name, error = format!("{:#}", e), "identity fetch failed; using config name");
                 sw.name.clone()
             }
         };
@@ -192,12 +192,12 @@ pub async fn run_cycle(
         {
             Ok(s) => s,
             Err(e) => {
-                tracing::warn!(switch = %identity, error = %e, "poll failed, skipping switch this cycle");
+                tracing::warn!(switch = %identity, error = format!("{:#}", e), "poll failed, skipping switch this cycle");
                 observations.push(SwitchObservation {
                     config_name: sw.name.clone(),
                     display_name: identity.clone(),
                     reachable: false,
-                    error: Some(format!("{}", e)),
+                    error: Some(format!("{:#}", e)),
                     ports: vec![],
                 });
                 continue;

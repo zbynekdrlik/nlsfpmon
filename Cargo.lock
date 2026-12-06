@@ -830,20 +830,19 @@ checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
 
 [[package]]
 name = "mikrotik-proto"
-version = "0.2.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4bfa65d096fee86dd1f27c579bc729d4fdb0b1bfee24e2fc71acd0a8349e836"
+checksum = "ee500d537f658fab462ea8125cac95641514b5e0c8334dae9ffa5786c4bedfed"
 dependencies = [
  "hashbrown 0.17.0",
  "thiserror",
- "uuid",
 ]
 
 [[package]]
 name = "mikrotik-rs"
-version = "0.8.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eee69e2a6bd3a789d1bf798286c6448c1cd689b66a28db565f86c3f193a0e6fe"
+checksum = "eca988258b8afbe7c046bfdb6862d8cd78646e1e6b6a1f2d1db921258078331c"
 dependencies = [
  "mikrotik-proto",
  "mikrotik-tokio",
@@ -851,9 +850,9 @@ dependencies = [
 
 [[package]]
 name = "mikrotik-tokio"
-version = "0.2.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a223d8a1a4e0646071ed7afc8a7d59edb7e14af3471713e2def2838025cde101"
+checksum = "a48a5141cb7f5f9b2d72dcea16eeb4a85ed5ebe7fb44092c151f9a1743151bba"
 dependencies = [
  "mikrotik-proto",
  "thiserror",
@@ -873,7 +872,7 @@ dependencies = [
 
 [[package]]
 name = "nlsfpmon"
-version = "0.5.0-dev.1"
+version = "0.5.1-dev.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1691,15 +1690,6 @@ name = "utf8parse"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
-
-[[package]]
-name = "uuid"
-version = "1.23.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddd74a9687298c6858e9b88ec8935ec45d22e8fd5e6394fa1bd4e99a87789c76"
-dependencies = [
- "getrandom 0.4.2",
-]
 
 [[package]]
 name = "valuable"
