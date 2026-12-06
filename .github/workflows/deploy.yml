@@ -41,6 +41,10 @@ jobs:
         env:
           CONFIG_YAML: ${{ secrets.NLSFPMON_CONFIG_YAML }}
         run: |
+          if [ -z "$CONFIG_YAML" ]; then
+            echo "::error::secret NLSFPMON_CONFIG_YAML is empty or missing; refusing to deploy"
+            exit 1
+          fi
           install -m 0755 artifact/nlsfpmon /tmp/nlsfpmon
           install -m 0644 deploy/nlsfpmon.service /tmp/nlsfpmon.service
           install -m 0755 deploy/install.sh /tmp/install.sh
