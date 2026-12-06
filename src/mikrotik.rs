@@ -205,6 +205,11 @@ fn apply_rates(switch_name: &str, ports: &mut [PortStats], rates: HashMap<String
     }
 }
 
+/// TCP connect + API login.
+async fn connect_device(addr: &str, username: &str, password: &str) -> Result<MikrotikDevice> {
+    Ok(MikrotikDevice::connect(addr, username, Some(password)).await?)
+}
+
 /// `/interface/ethernet/monitor numbers=<running> once` — `once` makes it a one-shot
 /// command; without it `monitor` streams forever.
 fn monitor_command(running: &[String]) -> mikrotik_rs::Command {
@@ -254,7 +259,7 @@ impl PortStatsSource for MikrotikSource {
         password: &str,
     ) -> Result<String> {
         let addr = format!("{}:{}", host, port);
-        let device = MikrotikDevice::connect(addr.as_str(), username, Some(password))
+        let device = connect_device(&addr, username, password)
             .await
             .with_context(|| format!("connect for identity ({})", addr))?;
 
@@ -283,7 +288,7 @@ impl PortStatsSource for MikrotikSource {
     ) -> Result<Vec<PortStats>> {
         let addr = format!("{}:{}", host, port);
 
-        let device = MikrotikDevice::connect(addr.as_str(), username, Some(password))
+        let device = connect_device(&addr, username, password)
             .await
             .with_context(|| format!("connect {} ({})", switch_name, addr))?;
 
@@ -534,7 +539,8 @@ mod tests {
         }
     }
 
-    // #10: the router's 121-row bridge host table must arrive whole, not 16 rows.
+    // #10: every row up to !done is returned. (The 16-row cut-off itself lived in
+    // mikrotik-tokio 0.2; the unbounded receiver type of 0.10 is what rules it out.)
     #[tokio::test]
     async fn collect_rows_returns_every_row_until_done() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -611,5 +617,25 @@ mod tests {
         let err = res.unwrap_err().to_string();
         assert!(err.contains("no !done within"), "{}", err);
         drop(tx);
+    }
+
+    // A device that accepts TCP but never answers /login must not stall the monitor.
+    #[tokio::test(start_paused = true)]
+    async fn connect_times_out_when_login_never_answers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let _hold = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+            drop(sock);
+        });
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            connect_device(&addr, "u", "p"),
+        )
+        .await
+        .expect("connect_device must give up on its own before 120 s");
+        let err = format!("{:#}", res.err().expect("must be an error"));
+        assert!(err.contains("no login answer within"), "{}", err);
     }
 }
