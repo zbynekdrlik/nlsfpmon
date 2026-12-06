@@ -91,6 +91,40 @@ pub fn build_summary_text(switches: &[SwitchObservation], min_link_speed_mbps: u
     out.trim_end().to_string()
 }
 
+/// The `nlsfpmon_started` message, built ONCE from the first cycle (the cycle whose slow
+/// ports are baselined) and resent unchanged if posting fails, so a retry never drops a
+/// baselined port or lists a port that already got its own alert.
+#[derive(Debug, Default)]
+pub struct StartupSummary {
+    text: Option<String>,
+    sent: bool,
+}
+
+impl StartupSummary {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Text to post after this cycle, or `None` once sent.
+    pub fn pending(
+        &mut self,
+        switches: &[SwitchObservation],
+        min_link_speed_mbps: u64,
+    ) -> Option<String> {
+        if self.sent {
+            return None;
+        }
+        let text = self
+            .text
+            .get_or_insert_with(|| build_summary_text(switches, min_link_speed_mbps));
+        Some(text.clone())
+    }
+
+    pub fn mark_sent(&mut self) {
+        self.sent = true;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

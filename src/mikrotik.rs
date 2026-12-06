@@ -119,6 +119,16 @@ async fn fetch_rates(
         }
     }
     tracing::debug!(switch = switch_name, requested = running.len(), got = out.len(), rates = ?out, "link rates fetched");
+    if out.len() < running.len() {
+        let missing: Vec<&String> = running.iter().filter(|n| !out.contains_key(*n)).collect();
+        tracing::warn!(
+            switch = switch_name,
+            requested = running.len(),
+            got = out.len(),
+            missing = ?missing,
+            "monitor returned no rate for some running ports; slow-link check blind for them"
+        );
+    }
     Ok(out)
 }
 
