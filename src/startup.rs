@@ -296,4 +296,29 @@ mod tests {
         assert!(!text.contains("slow"), "{}", text);
         assert!(!text.contains("🐢"), "{}", text);
     }
+
+    #[test]
+    fn startup_summary_text_frozen_from_first_cycle_until_sent() {
+        let mut first_sw = copper("ether1", true, Some("100Mbps"));
+        first_sw.name = "ether1".into();
+        let cycle0 = vec![obs("router", true, None, vec![first_sw])];
+        // Later cycle: rate unknown, different port slow.
+        let cycle1 = vec![obs(
+            "router",
+            true,
+            None,
+            vec![
+                copper("ether1", true, None),
+                copper("ether2", true, Some("10Mbps")),
+            ],
+        )];
+        let mut s = StartupSummary::new();
+        let t0 = s.pending(&cycle0, 1000).expect("text on first cycle");
+        assert!(t0.contains("router / ether1: 100Mbps"), "{}", t0);
+        // Post failed (5xx): retry must resend the cycle-0 text, not a rebuilt one.
+        let t1 = s.pending(&cycle1, 1000).expect("still pending");
+        assert_eq!(t0, t1);
+        s.mark_sent();
+        assert!(s.pending(&cycle1, 1000).is_none());
+    }
 }
