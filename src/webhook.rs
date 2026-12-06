@@ -63,6 +63,8 @@ mod tests {
             new_fcs: Some(1),
             delta: Some(1),
             rate: None,
+            expected: None,
+            device: None,
             text: None,
             timestamp: "2026-05-07T00:00:00Z".into(),
         }

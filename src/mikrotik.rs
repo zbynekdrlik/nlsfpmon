@@ -8,12 +8,15 @@ pub struct MikrotikSource {
     /// (switch, port) already warned about as "running but no rate" — warn once until a rate
     /// shows up again, instead of every poll.
     rate_missing_warned: Mutex<HashSet<(String, String)>>,
+    /// Switches whose bridge host fetch is currently failing (warn once, info on recovery).
+    bridge_fail_warned: Mutex<HashSet<String>>,
 }
 
 impl MikrotikSource {
     pub fn new() -> Self {
         Self {
             rate_missing_warned: Mutex::new(HashSet::new()),
+            bridge_fail_warned: Mutex::new(HashSet::new()),
         }
     }
 
@@ -94,7 +97,65 @@ fn port_from_print_row(switch_name: &str, attrs: &Attrs, sfp_prefix: &str) -> Op
         running,
         sfp,
         rate: None,
+        macs: Vec::new(),
     })
+}
+
+/// Group `/interface/bridge/host` rows into port → sorted unique non-local MACs (upper case).
+fn macs_by_port(rows: &[Attrs]) -> HashMap<String, Vec<String>> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for r in rows {
+        if attr(r, "local") == Some("true") {
+            continue;
+        }
+        let port = attr(r, "on-interface").or_else(|| attr(r, "interface"));
+        if let (Some(port), Some(mac)) = (port, attr(r, "mac-address")) {
+            map.entry(port.to_string())
+                .or_default()
+                .push(mac.to_ascii_uppercase());
+        }
+    }
+    for v in map.values_mut() {
+        v.sort();
+        v.dedup();
+    }
+    map
+}
+
+async fn fetch_bridge_hosts(device: &MikrotikDevice, switch_name: &str) -> Result<Vec<Attrs>> {
+    let cmd = CommandBuilder::new()
+        .command("/interface/bridge/host/print")
+        .attribute(
+            ".proplist",
+            Some("mac-address,on-interface,interface,local"),
+        )
+        .build();
+    let mut rx = device
+        .send_command(cmd)
+        .await
+        .with_context(|| format!("send /interface/bridge/host/print to {}", switch_name))?;
+    let mut rows = Vec::new();
+    while let Some(event) = rx.recv().await {
+        match event {
+            Event::Reply { response, .. } => rows.push(response.attributes),
+            Event::Done { .. } | Event::Empty { .. } => break,
+            Event::Trap { response, .. } => {
+                return Err(anyhow!(
+                    "RouterOS trap from {} (bridge host): {}",
+                    switch_name,
+                    response.message
+                ));
+            }
+            Event::Fatal { reason } => {
+                return Err(anyhow!(
+                    "RouterOS fatal from {} (bridge host): {}",
+                    switch_name,
+                    reason
+                ));
+            }
+        }
+    }
+    Ok(rows)
 }
 
 /// Attach `rate` values from `/interface/ethernet/monitor once` rows to the ports.
@@ -274,6 +335,42 @@ impl PortStatsSource for MikrotikSource {
                 }
             }
         }
+        if !running.is_empty() {
+            // MACs identify devices for per-device expected speeds; failure only loses that.
+            match fetch_bridge_hosts(&device, switch_name).await {
+                Ok(rows) => {
+                    let mut by_port = macs_by_port(&rows);
+                    for p in out.iter_mut() {
+                        p.macs = by_port.remove(&p.name).unwrap_or_default();
+                    }
+                    tracing::debug!(
+                        switch = switch_name,
+                        rows = rows.len(),
+                        "bridge hosts fetched"
+                    );
+                    if self
+                        .bridge_fail_warned
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(switch_name)
+                    {
+                        tracing::info!(switch = switch_name, "bridge host fetch recovered");
+                    }
+                }
+                Err(e) => {
+                    let first = self
+                        .bridge_fail_warned
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(switch_name.to_string());
+                    if first {
+                        tracing::warn!(switch = switch_name, error = ?e, "bridge host fetch failed; per-device speed rules skipped until it recovers")
+                    } else {
+                        tracing::debug!(switch = switch_name, error = ?e, "bridge host fetch still failing")
+                    }
+                }
+            }
+        }
         Ok(out)
     }
 }
@@ -390,5 +487,39 @@ mod tests {
         assert_eq!(src.newly_missing("sw", &running, &only1), vec!["ether2"]);
         // Same port name on another switch is tracked separately.
         assert_eq!(src.newly_missing("sw2", &running, &only1), vec!["ether2"]);
+    }
+
+    #[test]
+    fn macs_grouped_per_port_excluding_local_and_deduped() {
+        let rows = vec![
+            row(&[
+                ("mac-address", "aa:aa:aa:aa:aa:01"),
+                ("on-interface", "ether1"),
+                ("local", "false"),
+            ]),
+            row(&[
+                ("mac-address", "AA:AA:AA:AA:AA:01"),
+                ("on-interface", "ether1"),
+                ("local", "false"),
+            ]),
+            row(&[
+                ("mac-address", "38:32:7A:00:00:01"),
+                ("on-interface", "ether1"),
+                ("local", "true"),
+            ]),
+            row(&[
+                ("mac-address", "BB:BB:BB:BB:BB:02"),
+                ("interface", "sfp1"),
+                ("local", "false"),
+            ]),
+            row(&[
+                ("mac-address", "CC:CC:CC:CC:CC:03"),
+                ("on-interface", "sfp1"),
+            ]),
+        ];
+        let m = macs_by_port(&rows);
+        assert_eq!(m["ether1"], vec!["AA:AA:AA:AA:AA:01"]);
+        assert_eq!(m["sfp1"], vec!["BB:BB:BB:BB:BB:02", "CC:CC:CC:CC:CC:03"]);
+        assert_eq!(m.len(), 2);
     }
 }

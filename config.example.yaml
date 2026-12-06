@@ -10,3 +10,12 @@ switches:
     username: admin
     password: REPLACE_ME
     port: 8728
+# Per-link expected speeds (port_speed_low fires when a running port is below its expectation).
+# devices: by MAC, applies when that MAC is the only device learned on the port (follows the device).
+# ports:   by switch config name + port (trunks, uplinks, WAN). Otherwise min_link_speed_mbps.
+expected_speeds:
+  devices:
+    "74:56:3C:30:69:7E": { mbps: 2500, name: ableton-foh }
+    "00:1D:C1:89:F8:4A": { mbps: 100, name: dante-card }
+  ports:
+    - { switch: switch-1, port: sfp-sfpplus1, mbps: 10000, name: trunk }

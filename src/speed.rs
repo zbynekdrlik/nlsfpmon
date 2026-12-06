@@ -72,14 +72,81 @@ pub fn decide_speed(
     }
 }
 
+/// The speed a port is expected to run at, and where that expectation came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expectation {
+    pub mbps: u64,
+    /// Device name (MAC rule) or port-rule name; `None` for the global default.
+    pub name: Option<String>,
+    pub source: ExpectationSource,
+    /// The device MAC for a device rule.
+    pub mac: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpectationSource {
+    Device,
+    Port,
+    Default,
+}
+
+/// Resolve the expected speed of `port` on switch `switch` (config name):
+/// 1. a device rule, when exactly one non-local MAC is learned on the port and it is listed;
+/// 2. a port rule for (switch, port);
+/// 3. `min_link_speed_mbps`.
+pub fn resolve_expected(
+    cfg: &crate::config::Config,
+    switch: &str,
+    port: &str,
+    macs: &[String],
+) -> Expectation {
+    if let [mac] = macs {
+        if let Some(d) = cfg.expected_speeds.devices.get(mac) {
+            return Expectation {
+                mbps: d.mbps,
+                name: Some(d.name.clone()),
+                source: ExpectationSource::Device,
+                mac: Some(mac.clone()),
+            };
+        }
+    }
+    if let Some(p) = cfg
+        .expected_speeds
+        .ports
+        .iter()
+        .find(|p| p.switch == switch && p.port == port)
+    {
+        return Expectation {
+            mbps: p.mbps,
+            name: p.name.clone(),
+            source: ExpectationSource::Port,
+            mac: None,
+        };
+    }
+    Expectation {
+        mbps: cfg.min_link_speed_mbps,
+        name: None,
+        source: ExpectationSource::Default,
+        mac: None,
+    }
+}
+
 /// Discord text for a `port_speed_low` event.
-pub fn alert_text(switch: &str, port: &str, rate: &str, min_mbps: u64) -> String {
+pub fn alert_text(
+    switch: &str,
+    port: &str,
+    device: Option<&str>,
+    rate: &str,
+    expected_mbps: u64,
+) -> String {
+    let dev = device.map(|d| format!(" ({})", d)).unwrap_or_default();
     format!(
-        "🐢 Slow link (< {}) — {} / {}: {}",
-        format_mbps(min_mbps),
+        "🐢 Slow link — {} / {}{}: {}, expected {}",
         switch,
         port,
-        rate
+        dev,
+        rate,
+        format_mbps(expected_mbps)
     )
 }
 
@@ -184,10 +251,87 @@ mod tests {
     }
 
     #[test]
-    fn alert_text_names_switch_port_rate() {
+    fn alert_text_names_switch_port_rate_and_expectation() {
         assert_eq!(
-            alert_text("router", "ether1", "100Mbps", 1000),
-            "🐢 Slow link (< 1Gbps) — router / ether1: 100Mbps"
+            alert_text("router", "ether1", None, "100Mbps", 1000),
+            "🐢 Slow link — router / ether1: 100Mbps, expected 1Gbps"
         );
+        assert_eq!(
+            alert_text("foh2", "ether1", Some("stream-snv"), "1Gbps", 2500),
+            "🐢 Slow link — foh2 / ether1 (stream-snv): 1Gbps, expected 2.5Gbps"
+        );
+    }
+
+    fn cfg_with_rules() -> crate::config::Config {
+        let yaml = r#"
+webhook_url: "https://example.com/wh"
+expected_speeds:
+  devices:
+    "AA:AA:AA:AA:AA:01": { mbps: 2500, name: pc25 }
+    "AA:AA:AA:AA:AA:02": { mbps: 100, name: dante100 }
+  ports:
+    - { switch: sw1, port: sfp1, mbps: 10000, name: trunk }
+    - { switch: sw1, port: ether9, mbps: 100 }
+switches:
+  - { name: sw1, host: 10.0.0.1, username: a, password: b }
+  - { name: sw2, host: 10.0.0.2, username: a, password: b }
+"#;
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut f, yaml.as_bytes()).unwrap();
+        crate::config::Config::load(f.path()).unwrap()
+    }
+
+    fn macs(m: &[&str]) -> Vec<String> {
+        m.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn device_rule_follows_single_mac_on_any_port() {
+        let cfg = cfg_with_rules();
+        let e = resolve_expected(&cfg, "sw2", "ether4", &macs(&["AA:AA:AA:AA:AA:01"]));
+        assert_eq!(e.mbps, 2500);
+        assert_eq!(e.name.as_deref(), Some("pc25"));
+        assert_eq!(e.source, ExpectationSource::Device);
+    }
+
+    #[test]
+    fn device_rule_beats_port_rule() {
+        let cfg = cfg_with_rules();
+        let e = resolve_expected(&cfg, "sw1", "ether9", &macs(&["AA:AA:AA:AA:AA:01"]));
+        assert_eq!(e.mbps, 2500);
+    }
+
+    #[test]
+    fn multiple_macs_ignore_device_rule_and_use_port_rule() {
+        let cfg = cfg_with_rules();
+        let e = resolve_expected(
+            &cfg,
+            "sw1",
+            "sfp1",
+            &macs(&["AA:AA:AA:AA:AA:01", "BB:BB:BB:BB:BB:BB"]),
+        );
+        assert_eq!(e.mbps, 10000);
+        assert_eq!(e.name.as_deref(), Some("trunk"));
+        assert_eq!(e.source, ExpectationSource::Port);
+    }
+
+    #[test]
+    fn port_rule_is_per_switch() {
+        let cfg = cfg_with_rules();
+        let e = resolve_expected(&cfg, "sw2", "sfp1", &[]);
+        assert_eq!(e.mbps, 1000);
+        assert_eq!(e.source, ExpectationSource::Default);
+        assert_eq!(e.name, None);
+    }
+
+    #[test]
+    fn unknown_single_mac_falls_back_to_port_then_default() {
+        let cfg = cfg_with_rules();
+        let e = resolve_expected(&cfg, "sw1", "ether9", &macs(&["CC:CC:CC:CC:CC:CC"]));
+        assert_eq!(e.mbps, 100);
+        assert_eq!(e.name, None);
+        assert_eq!(e.source, ExpectationSource::Port);
+        let e = resolve_expected(&cfg, "sw1", "ether3", &macs(&["CC:CC:CC:CC:CC:CC"]));
+        assert_eq!(e.mbps, 1000);
     }
 }
