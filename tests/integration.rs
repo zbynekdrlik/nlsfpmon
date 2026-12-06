@@ -1091,3 +1091,41 @@ async fn second_mac_next_to_device_does_not_repeat_alert() {
     }
     server.verify().await;
 }
+
+// Re-review of PR #11: the MAC grace is per link-up — a link drop must reset it.
+#[tokio::test]
+async fn mac_grace_resets_after_link_down() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .and(body_partial_json(
+            serde_json::json!({ "event": "port_speed_low" }),
+        ))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let url = format!("{}/wh", server.uri());
+    let cfg = cfg_with_expectations(url.clone());
+    let webhook = WebhookClient::new(url).unwrap();
+    let dante = ["AA:AA:AA:AA:AA:10"];
+    let source = Arc::new(MockSource::new(
+        "router",
+        vec![
+            vec![dev("ether3", false, None, &[])],
+            vec![dev("ether3", true, Some("100Mbps"), &[])], // deferred 1
+            vec![dev("ether3", true, Some("100Mbps"), &[])], // deferred 2
+            vec![dev("ether3", true, Some("100Mbps"), &[])], // fires (grace used up)
+            vec![dev("ether3", false, None, &[])],           // unplugged: grace resets
+            vec![dev("ether3", true, Some("100Mbps"), &[])], // allowed device, MAC not yet learned
+            vec![dev("ether3", true, Some("100Mbps"), &dante)],
+        ],
+    ));
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    for _ in 0..7 {
+        run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
+    }
+    server.verify().await;
+}

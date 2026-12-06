@@ -8,7 +8,9 @@ Monitors MikroTik switches and fires a webhook (n8n → Discord) on:
   a device rule (`expected_speeds.devices`, by MAC — used when that MAC is the only one learned
   on the port, so it follows the device between ports), else a port rule
   (`expected_speeds.ports`, e.g. 10G trunks, a 100M WAN), else `min_link_speed_mbps` (default 1000).
-  A device expectation is kept while its MAC ages out of the bridge table until the link drops. Fires on the transition (link came up slow, or rate dropped); ports already
+  A device expectation is kept while its MAC ages out of the bridge table until the link drops.
+  When device rules exist, a slow link that has no learned MAC yet is reported up to 2 poll
+  cycles late (the device behind it may still turn out to be a listed one). Fires on the transition (link came up slow, or rate dropped); ports already
   slow when the daemon starts are listed in the `nlsfpmon_started` summary instead.
   The rate comes from `/interface/ethernet/monitor once`.
 - `nlsfpmon_started` — one summary after the first poll cycle
