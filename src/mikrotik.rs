@@ -481,4 +481,56 @@ mod tests {
         assert_eq!(m["sfp1"], vec!["BB:BB:BB:BB:BB:02", "CC:CC:CC:CC:CC:03"]);
         assert_eq!(m.len(), 2);
     }
+
+    fn reply(i: usize) -> Event {
+        let tag = mikrotik_rs::Tag::from_raw(7);
+        let mut attributes = HashMap::new();
+        attributes.insert(
+            "mac-address".to_string(),
+            Some(format!("02:00:00:00:00:{:02X}", i)),
+        );
+        Event::Reply {
+            tag,
+            response: mikrotik_rs::ReplyResponse {
+                tag,
+                attributes,
+                attributes_raw: Default::default(),
+            },
+        }
+    }
+
+    // #10: the router's 121-row bridge host table must arrive whole, not 16 rows.
+    #[tokio::test]
+    async fn collect_rows_returns_every_row_until_done() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for i in 0..121 {
+            tx.send(reply(i)).unwrap();
+        }
+        tx.send(Event::Done {
+            tag: mikrotik_rs::Tag::from_raw(7),
+        })
+        .unwrap();
+        let rows = collect_rows(&mut rx, "router", "bridge host")
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 121);
+    }
+
+    // #10: a reply stream that ends without !done (library cancelled the command, connection
+    // lost) is a truncated answer — it must be an error, never partial rows.
+    #[tokio::test]
+    async fn collect_rows_errors_when_stream_ends_without_done() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for i in 0..16 {
+            tx.send(reply(i)).unwrap();
+        }
+        drop(tx);
+        let err = collect_rows(&mut rx, "router", "bridge host")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ended without !done"), "{}", err);
+        assert!(err.contains("router"), "{}", err);
+        assert!(err.contains("16 rows"), "{}", err);
+    }
 }
