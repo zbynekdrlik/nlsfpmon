@@ -1,6 +1,6 @@
 [package]
 name = "nlsfpmon"
-version = "0.4.2-dev.1"
+version = "0.5.0-dev.1"
 edition = "2021"
 description = "Single-purpose monitor: fires webhook on FCS error growth on MikroTik SFP ports"
 license = "MIT"
