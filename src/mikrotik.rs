@@ -81,7 +81,14 @@ async fn collect_rows(
                     reason
                 ));
             }
-            None => return Ok(rows),
+            None => {
+                return Err(anyhow!(
+                    "RouterOS reply from {} ({}) ended without !done after {} rows (command cancelled or connection lost)",
+                    switch_name,
+                    what,
+                    rows.len()
+                ));
+            }
         }
     }
 }
