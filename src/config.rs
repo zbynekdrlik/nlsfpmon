@@ -362,6 +362,23 @@ switches:
     }
 
     #[test]
+    fn expected_speeds_rejects_same_mac_in_two_cases() {
+        let yaml = r#"
+webhook_url: "https://example.com/wh"
+expected_speeds:
+  devices:
+    "aa:bb:cc:dd:ee:ff": { mbps: 100, name: one }
+    "AA:BB:CC:DD:EE:FF": { mbps: 2500, name: two }
+switches:
+  - { name: sw1, host: 10.0.0.1, username: a, password: b }
+"#;
+        let err = Config::load(write_tmp(yaml).path())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("listed twice"), "{}", err);
+    }
+
+    #[test]
     fn expected_speeds_rejects_bad_mac_zero_unknown_switch_duplicate() {
         let head = "webhook_url: \"https://example.com/wh\"\nswitches:\n  - { name: sw1, host: 10.0.0.1, username: a, password: b }\n";
         assert!(load_err(&format!(

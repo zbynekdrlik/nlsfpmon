@@ -941,3 +941,153 @@ async fn trunk_port_rule_10g_linking_at_1g_fires() {
     }
     server.verify().await;
 }
+
+// Review of PR #11: a listed 100M device replugged is polled before its MAC is learned.
+#[tokio::test]
+async fn allowed_100m_device_replugged_before_mac_learned_does_not_fire() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .and(body_partial_json(
+            serde_json::json!({ "event": "port_speed_low" }),
+        ))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let url = format!("{}/wh", server.uri());
+    let cfg = cfg_with_expectations(url.clone());
+    let webhook = WebhookClient::new(url).unwrap();
+    let m = ["AA:AA:AA:AA:AA:10"];
+    let source = Arc::new(MockSource::new(
+        "router",
+        vec![
+            vec![dev("ether3", false, None, &[])],
+            vec![dev("ether3", true, Some("100Mbps"), &[])], // link up, MAC not yet learned
+            vec![dev("ether3", true, Some("100Mbps"), &m)],
+            vec![dev("ether3", true, Some("100Mbps"), &m)],
+        ],
+    ));
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    for _ in 0..4 {
+        run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
+    }
+    server.verify().await;
+}
+
+// The replug grace is bounded: a slow device whose MAC never shows up still alerts.
+#[tokio::test]
+async fn slow_link_without_any_mac_still_fires_after_grace() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .and(body_partial_json(
+            serde_json::json!({ "event": "port_speed_low", "port": "ether3" }),
+        ))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let url = format!("{}/wh", server.uri());
+    let cfg = cfg_with_expectations(url.clone());
+    let webhook = WebhookClient::new(url).unwrap();
+    let source = Arc::new(MockSource::new(
+        "router",
+        vec![
+            vec![dev("ether3", false, None, &[])],
+            vec![dev("ether3", true, Some("100Mbps"), &[])],
+            vec![dev("ether3", true, Some("100Mbps"), &[])],
+            vec![dev("ether3", true, Some("100Mbps"), &[])],
+            vec![dev("ether3", true, Some("100Mbps"), &[])],
+        ],
+    ));
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    for _ in 0..5 {
+        run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
+    }
+    server.verify().await;
+}
+
+// Review of PR #11: a failed post must not forget the device expectation.
+#[tokio::test]
+async fn device_expectation_survives_failed_post_and_retry_fires() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .and(body_partial_json(serde_json::json!({
+            "event": "port_speed_low",
+            "expected": "2.5Gbps",
+            "device": "stream-snv"
+        })))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let url = format!("{}/wh", server.uri());
+    let cfg = cfg_with_expectations(url.clone());
+    let webhook = WebhookClient::new(url).unwrap();
+    let m = ["AA:AA:AA:AA:AA:25"];
+    let source = Arc::new(MockSource::new(
+        "sw",
+        vec![
+            vec![dev("ether1", false, None, &[])],
+            vec![dev("ether1", true, Some("1Gbps"), &m)], // fires, 503
+            vec![dev("ether1", true, Some("1Gbps"), &[])], // MAC gone: retry with 2.5G
+        ],
+    ));
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    for _ in 0..3 {
+        run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
+    }
+    server.verify().await;
+}
+
+// Review of PR #11: a second MAC appearing next to the device must not re-arm the alert.
+#[tokio::test]
+async fn second_mac_next_to_device_does_not_repeat_alert() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .and(body_partial_json(
+            serde_json::json!({ "event": "port_speed_low" }),
+        ))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let url = format!("{}/wh", server.uri());
+    let cfg = cfg_with_expectations(url.clone());
+    let webhook = WebhookClient::new(url).unwrap();
+    let m = ["AA:AA:AA:AA:AA:25"];
+    let m2 = ["AA:AA:AA:AA:AA:25", "DD:DD:DD:DD:DD:DD"];
+    let source = Arc::new(MockSource::new(
+        "sw",
+        vec![
+            vec![dev("ether1", false, None, &[])],
+            vec![dev("ether1", true, Some("1Gbps"), &m)], // fires
+            vec![dev("ether1", true, Some("1Gbps"), &m2)],
+            vec![dev("ether1", true, Some("1Gbps"), &m)],
+            vec![dev("ether1", true, Some("1Gbps"), &m2)],
+            vec![dev("ether1", true, Some("1Gbps"), &m)],
+        ],
+    ));
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    for _ in 0..6 {
+        run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
+    }
+    server.verify().await;
+}
