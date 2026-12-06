@@ -2,6 +2,8 @@ webhook_url: "https://n8n-wh.newlevel.media/webhook/6fbb57fd-7347-4e35-8f18-d364
 poll_interval_secs: 60
 sfp_name_prefix: "sfp"
 healthy_after_reconnect_secs: 900
+# Alert (port_speed_low) when any running port negotiates below this rate. Default 1000 (1 Gbit/s).
+min_link_speed_mbps: 1000
 switches:
   - name: switch-1
     host: 10.77.8.1

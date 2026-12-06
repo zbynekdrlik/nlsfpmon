@@ -38,6 +38,9 @@ pub struct Config {
     pub sfp_name_prefix: String,
     #[serde(default = "default_healthy_secs")]
     pub healthy_after_reconnect_secs: u64,
+    /// Alert when a running port (any port, not just SFP) negotiates below this rate.
+    #[serde(default = "default_min_link_speed_mbps")]
+    pub min_link_speed_mbps: u64,
     pub switches: Vec<SwitchConfig>,
 }
 
@@ -51,6 +54,10 @@ fn default_sfp_prefix() -> String {
 
 fn default_healthy_secs() -> u64 {
     900
+}
+
+fn default_min_link_speed_mbps() -> u64 {
+    1000
 }
 
 impl Config {
@@ -83,6 +90,9 @@ impl Config {
         if self.healthy_after_reconnect_secs == 0 {
             return Err(anyhow!("config: healthy_after_reconnect_secs must be > 0"));
         }
+        if self.min_link_speed_mbps == 0 {
+            return Err(anyhow!("config: min_link_speed_mbps must be > 0"));
+        }
         Ok(())
     }
 }
@@ -113,6 +123,7 @@ switches:
         assert_eq!(cfg.poll_interval_secs, 60); // default
         assert_eq!(cfg.sfp_name_prefix, "sfp"); // default
         assert_eq!(cfg.switches[0].port, 8728); // default
+        assert_eq!(cfg.min_link_speed_mbps, 1000); // default
         assert_eq!(cfg.switches.len(), 1);
     }
 
@@ -202,5 +213,31 @@ switches:
         let f = write_tmp(yaml);
         let err = Config::load(f.path()).unwrap_err();
         assert!(err.to_string().contains("healthy_after_reconnect_secs"));
+    }
+
+    #[test]
+    fn reads_custom_min_link_speed() {
+        let yaml = r#"
+webhook_url: "https://example.com/wh"
+min_link_speed_mbps: 2500
+switches:
+  - { name: sw1, host: 10.0.0.1, username: a, password: b }
+"#;
+        let f = write_tmp(yaml);
+        let cfg = Config::load(f.path()).unwrap();
+        assert_eq!(cfg.min_link_speed_mbps, 2500);
+    }
+
+    #[test]
+    fn rejects_zero_min_link_speed() {
+        let yaml = r#"
+webhook_url: "https://example.com/wh"
+min_link_speed_mbps: 0
+switches:
+  - { name: sw1, host: 10.0.0.1, username: a, password: b }
+"#;
+        let f = write_tmp(yaml);
+        let err = Config::load(f.path()).unwrap_err();
+        assert!(err.to_string().contains("min_link_speed_mbps"));
     }
 }

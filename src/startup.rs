@@ -1,11 +1,13 @@
 use crate::monitor::SwitchObservation;
+use crate::speed::{format_mbps, parse_rate_mbps};
 use std::fmt::Write;
 
 /// Build the multi-line Discord text for an `nlsfpmon_started` event.
 ///
-/// Reachable switches listed first with `🟢` and per-port up/down status, then
+/// Reachable switches listed first with `🟢` and per-SFP-port up/down status, then
+/// every running port (any type) negotiated below `min_link_speed_mbps`, then
 /// unreachable switches with `⚠️ ... UNREACHABLE` and the captured error.
-pub fn build_summary_text(switches: &[SwitchObservation]) -> String {
+pub fn build_summary_text(switches: &[SwitchObservation], min_link_speed_mbps: u64) -> String {
     let total_switches = switches.len();
     let unreachable: Vec<&SwitchObservation> = switches.iter().filter(|s| !s.reachable).collect();
     let total_unreachable = unreachable.len();
@@ -13,14 +15,25 @@ pub fn build_summary_text(switches: &[SwitchObservation]) -> String {
         .iter()
         .filter(|s| s.reachable)
         .flat_map(|s| s.ports.iter())
-        .filter(|p| p.running)
+        .filter(|p| p.sfp && p.running)
         .count();
     let total_down: usize = switches
         .iter()
         .filter(|s| s.reachable)
         .flat_map(|s| s.ports.iter())
-        .filter(|p| !p.running)
+        .filter(|p| p.sfp && !p.running)
         .count();
+    let slow: Vec<(&str, &str, &str)> = switches
+        .iter()
+        .filter(|s| s.reachable)
+        .flat_map(|s| s.ports.iter().map(move |p| (s, p)))
+        .filter(|(_, p)| p.running)
+        .filter_map(|(s, p)| {
+            let raw = p.rate.as_deref()?;
+            let mbps = parse_rate_mbps(raw)?;
+            (mbps < min_link_speed_mbps).then_some((s.display_name.as_str(), p.name.as_str(), raw))
+        })
+        .collect();
 
     let mut out = String::with_capacity(1024);
     let _ = writeln!(out, "🚀 nlsfpmon started");
@@ -31,6 +44,9 @@ pub fn build_summary_text(switches: &[SwitchObservation]) -> String {
     if total_down > 0 {
         bits.push(format!("{} down", total_down));
     }
+    if !slow.is_empty() {
+        bits.push(format!("{} slow links", slow.len()));
+    }
     if total_unreachable > 0 {
         bits.push(format!("{} switch UNREACHABLE", total_unreachable));
     }
@@ -39,16 +55,28 @@ pub fn build_summary_text(switches: &[SwitchObservation]) -> String {
 
     for sw in switches.iter().filter(|s| s.reachable) {
         let _ = writeln!(out, "🟢 {}", sw.display_name);
-        if sw.ports.is_empty() {
+        let sfp_ports: Vec<_> = sw.ports.iter().filter(|p| p.sfp).collect();
+        if sfp_ports.is_empty() {
             let _ = writeln!(out, "   (no SFP ports matched prefix)");
         } else {
-            for p in &sw.ports {
+            for p in sfp_ports {
                 if p.running {
                     let _ = writeln!(out, "   ✅ {} (fcs={})", p.name, p.fcs_error);
                 } else {
                     let _ = writeln!(out, "   ❌ {} DOWN", p.name);
                 }
             }
+        }
+        let _ = writeln!(out);
+    }
+    if !slow.is_empty() {
+        let _ = writeln!(
+            out,
+            "🐢 Slow links (< {})",
+            format_mbps(min_link_speed_mbps)
+        );
+        for (sw, port, rate) in &slow {
+            let _ = writeln!(out, "   {} / {}: {}", sw, port, rate);
         }
         let _ = writeln!(out);
     }
@@ -73,6 +101,18 @@ mod tests {
             name: name.into(),
             fcs_error: fcs,
             running,
+            sfp: true,
+            rate: None,
+        }
+    }
+
+    fn copper(name: &str, running: bool, rate: Option<&str>) -> PortStats {
+        PortStats {
+            name: name.into(),
+            fcs_error: 0,
+            running,
+            sfp: false,
+            rate: rate.map(String::from),
         }
     }
 
@@ -106,7 +146,7 @@ mod tests {
                 vec![ps("sfp1", true, 0), ps("sfp2", true, 0)],
             ),
         ];
-        let text = build_summary_text(&switches);
+        let text = build_summary_text(&switches, 1000);
         assert!(text.starts_with("🚀 nlsfpmon started"));
         assert!(text.contains("2 switches"));
         assert!(text.contains("4 SFP ports up"));
@@ -125,7 +165,7 @@ mod tests {
             None,
             vec![ps("sfp1", true, 0), ps("sfp2", false, 0)],
         )];
-        let text = build_summary_text(&switches);
+        let text = build_summary_text(&switches, 1000);
         assert!(text.contains("1 SFP ports up · 1 down"));
         assert!(text.contains("✅ sfp1 (fcs=0)"));
         assert!(text.contains("❌ sfp2 DOWN"));
@@ -137,7 +177,7 @@ mod tests {
             obs("foh1", true, None, vec![ps("sfp1", true, 0)]),
             obs("stage", false, Some("connect timeout"), vec![]),
         ];
-        let text = build_summary_text(&switches);
+        let text = build_summary_text(&switches, 1000);
         assert!(text.contains("2 switches"));
         assert!(text.contains("1 SFP ports up"));
         assert!(text.contains("1 switch UNREACHABLE"));
@@ -155,7 +195,7 @@ mod tests {
             obs("foh1", false, Some("connect timeout"), vec![]),
             obs("stage", false, Some("auth failed"), vec![]),
         ];
-        let text = build_summary_text(&switches);
+        let text = build_summary_text(&switches, 1000);
         assert!(text.contains("0 SFP ports up"));
         assert!(text.contains("2 switch UNREACHABLE"));
         assert!(text.contains("⚠️ foh1 UNREACHABLE"));
@@ -167,7 +207,7 @@ mod tests {
     #[test]
     fn summary_reachable_no_ports() {
         let switches = vec![obs("foh1", true, None, vec![])];
-        let text = build_summary_text(&switches);
+        let text = build_summary_text(&switches, 1000);
         assert!(text.contains("🟢 foh1"));
         assert!(text.contains("(no SFP ports matched prefix)"));
         assert!(text.contains("0 SFP ports up"));
@@ -201,10 +241,59 @@ mod tests {
             obs("c", false, Some("err"), vec![]),
             obs("d", false, Some("err"), vec![]),
         ];
-        let text = build_summary_text(&switches);
+        let text = build_summary_text(&switches, 1000);
         assert!(text.contains("4 switches"));
         assert!(text.contains("6 SFP ports up"));
         assert!(text.contains("2 down"));
         assert!(text.contains("2 switch UNREACHABLE"));
+    }
+
+    #[test]
+    fn summary_lists_slow_links_and_ignores_copper_in_sfp_counts() {
+        let mut sfp_fast = ps("sfp-sfpplus1", true, 0);
+        sfp_fast.rate = Some("10Gbps".into());
+        let switches = vec![
+            obs(
+                "router",
+                true,
+                None,
+                vec![
+                    copper("ether1", true, Some("100Mbps")),
+                    copper("ether2", true, Some("1Gbps")),
+                    copper("ether3", false, None),
+                    sfp_fast,
+                ],
+            ),
+            obs(
+                "stage",
+                true,
+                None,
+                vec![copper("ether5", true, Some("10Mbps"))],
+            ),
+        ];
+        let text = build_summary_text(&switches, 1000);
+        assert!(text.contains("1 SFP ports up"), "{}", text);
+        assert!(!text.contains(" down"), "{}", text);
+        assert!(text.contains("2 slow links"), "{}", text);
+        assert!(text.contains("🐢 Slow links (< 1Gbps)"), "{}", text);
+        assert!(text.contains("router / ether1: 100Mbps"), "{}", text);
+        assert!(text.contains("stage / ether5: 10Mbps"), "{}", text);
+        assert!(!text.contains("ether2"), "{}", text);
+        assert!(!text.contains("ether3"), "{}", text);
+        // copper ports are not listed as SFP ports
+        assert!(text.contains("(no SFP ports matched prefix)"), "{}", text);
+    }
+
+    #[test]
+    fn summary_without_slow_links_has_no_slow_section() {
+        let switches = vec![obs(
+            "a",
+            true,
+            None,
+            vec![copper("ether1", true, Some("1Gbps"))],
+        )];
+        let text = build_summary_text(&switches, 1000);
+        assert!(!text.contains("slow"), "{}", text);
+        assert!(!text.contains("🐢"), "{}", text);
     }
 }
