@@ -53,6 +53,39 @@ impl Default for MikrotikSource {
 
 type Attrs = HashMap<String, Option<String>>;
 
+/// Collect every reply row of one command until `!done` / `!empty`.
+/// `!trap` / `!fatal` are errors naming `what` on `switch_name`.
+async fn collect_rows(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Event>,
+    switch_name: &str,
+    what: &str,
+) -> Result<Vec<Attrs>> {
+    let mut rows = Vec::new();
+    loop {
+        match rx.recv().await {
+            Some(Event::Reply { response, .. }) => rows.push(response.attributes),
+            Some(Event::Done { .. }) | Some(Event::Empty { .. }) => return Ok(rows),
+            Some(Event::Trap { response, .. }) => {
+                return Err(anyhow!(
+                    "RouterOS trap from {} ({}): {}",
+                    switch_name,
+                    what,
+                    response.message
+                ));
+            }
+            Some(Event::Fatal { reason }) => {
+                return Err(anyhow!(
+                    "RouterOS fatal from {} ({}): {}",
+                    switch_name,
+                    what,
+                    reason
+                ));
+            }
+            None => return Ok(rows),
+        }
+    }
+}
+
 fn attr<'a>(attrs: &'a Attrs, key: &str) -> Option<&'a str> {
     attrs.get(key).and_then(|v| v.as_deref())
 }
@@ -134,28 +167,7 @@ async fn fetch_bridge_hosts(device: &MikrotikDevice, switch_name: &str) -> Resul
         .send_command(cmd)
         .await
         .with_context(|| format!("send /interface/bridge/host/print to {}", switch_name))?;
-    let mut rows = Vec::new();
-    while let Some(event) = rx.recv().await {
-        match event {
-            Event::Reply { response, .. } => rows.push(response.attributes),
-            Event::Done { .. } | Event::Empty { .. } => break,
-            Event::Trap { response, .. } => {
-                return Err(anyhow!(
-                    "RouterOS trap from {} (bridge host): {}",
-                    switch_name,
-                    response.message
-                ));
-            }
-            Event::Fatal { reason } => {
-                return Err(anyhow!(
-                    "RouterOS fatal from {} (bridge host): {}",
-                    switch_name,
-                    reason
-                ));
-            }
-        }
-    }
-    Ok(rows)
+    collect_rows(&mut rx, switch_name, "bridge host").await
 }
 
 /// Attach `rate` values from `/interface/ethernet/monitor once` rows to the ports.
@@ -185,29 +197,9 @@ async fn fetch_rates(
         .await
         .with_context(|| format!("send /interface/ethernet/monitor to {}", switch_name))?;
     let mut out = HashMap::new();
-    while let Some(event) = rx.recv().await {
-        match event {
-            Event::Reply { response, .. } => {
-                let attrs = &response.attributes;
-                if let (Some(name), Some(rate)) = (attr(attrs, "name"), attr(attrs, "rate")) {
-                    out.insert(name.to_string(), rate.to_string());
-                }
-            }
-            Event::Done { .. } | Event::Empty { .. } => break,
-            Event::Trap { response, .. } => {
-                return Err(anyhow!(
-                    "RouterOS trap from {} (monitor): {}",
-                    switch_name,
-                    response.message
-                ));
-            }
-            Event::Fatal { reason } => {
-                return Err(anyhow!(
-                    "RouterOS fatal from {} (monitor): {}",
-                    switch_name,
-                    reason
-                ));
-            }
+    for attrs in collect_rows(&mut rx, switch_name, "monitor").await? {
+        if let (Some(name), Some(rate)) = (attr(&attrs, "name"), attr(&attrs, "rate")) {
+            out.insert(name.to_string(), rate.to_string());
         }
     }
     tracing::debug!(switch = switch_name, requested = running.len(), got = out.len(), rates = ?out, "link rates fetched");
@@ -236,26 +228,10 @@ impl PortStatsSource for MikrotikSource {
             .await
             .with_context(|| format!("send /system/identity/print to {}", addr))?;
 
-        while let Some(event) = rx.recv().await {
-            match event {
-                Event::Reply { response, .. } => {
-                    if let Some(name) = response.attributes.get("name").and_then(|v| v.as_deref()) {
-                        return Ok(name.to_string());
-                    }
-                }
-                Event::Done { .. } | Event::Empty { .. } => break,
-                Event::Trap { response, .. } => {
-                    return Err(anyhow!(
-                        "RouterOS trap fetching identity: {}",
-                        response.message
-                    ));
-                }
-                Event::Fatal { reason } => {
-                    return Err(anyhow!("RouterOS fatal fetching identity: {}", reason));
-                }
-            }
-        }
-        Err(anyhow!("/system/identity/print returned no name attribute"))
+        let rows = collect_rows(&mut rx, &addr, "identity").await?;
+        rows.iter()
+            .find_map(|r| attr(r, "name").map(str::to_string))
+            .ok_or_else(|| anyhow!("/system/identity/print returned no name attribute"))
     }
 
     async fn poll(
@@ -286,26 +262,9 @@ impl PortStatsSource for MikrotikSource {
         })?;
 
         let mut out = Vec::new();
-        while let Some(event) = rx.recv().await {
-            match event {
-                Event::Reply { response, .. } => {
-                    if let Some(ps) =
-                        port_from_print_row(switch_name, &response.attributes, sfp_prefix)
-                    {
-                        out.push(ps);
-                    }
-                }
-                Event::Done { .. } | Event::Empty { .. } => break,
-                Event::Trap { response, .. } => {
-                    return Err(anyhow!(
-                        "RouterOS trap from {}: {}",
-                        switch_name,
-                        response.message
-                    ));
-                }
-                Event::Fatal { reason } => {
-                    return Err(anyhow!("RouterOS fatal from {}: {}", switch_name, reason));
-                }
+        for attrs in collect_rows(&mut rx, switch_name, "ethernet print").await? {
+            if let Some(ps) = port_from_print_row(switch_name, &attrs, sfp_prefix) {
+                out.push(ps);
             }
         }
 
