@@ -39,7 +39,15 @@ pub struct PortState {
     /// while the port has no learned MAC (bridge host aging of a quiet device), so the
     /// expectation does not flap to the default. Cleared when the port goes down.
     pub device_expectation: Option<crate::speed::Expectation>,
+    /// Cycles a slow-link alert was deferred during the current link-up because no MAC
+    /// was learned yet (see `SPEED_MAC_GRACE_CYCLES`). Reset when the port goes down.
+    pub speed_grace_used: u8,
 }
+
+/// A port polled right after link-up often has no learned MAC yet, so a device rule
+/// (e.g. an allowed 100M device) cannot apply. Defer a slow-link alert this many cycles
+/// while the port has no MAC; a device that never shows a MAC still alerts afterwards.
+const SPEED_MAC_GRACE_CYCLES: u8 = 2;
 
 /// What we saw on one switch during one cycle. Used by monitor::run to build the startup summary.
 #[derive(Debug, Clone)]
@@ -238,20 +246,24 @@ async fn process_speed(
 ) -> usize {
     let mut cur = state.get(key, &ps.name);
     let resolved = crate::speed::resolve_expected(cfg, key, &ps.name, &ps.macs);
-    let expectation = match (&resolved.source, &cur.device_expectation) {
-        (crate::speed::ExpectationSource::Device, _) => resolved,
-        (_, Some(remembered)) if ps.running && ps.macs.is_empty() => remembered.clone(),
-        _ => resolved,
-    };
-    cur.device_expectation = if !ps.running {
-        None
-    } else if expectation.source == crate::speed::ExpectationSource::Device {
-        Some(expectation.clone())
-    } else if ps.macs.is_empty() {
-        cur.device_expectation.clone()
+    // Keep a device expectation for the whole link-up while its MAC is absent (aged out)
+    // or still among the learned MACs (a second MAC appeared beside it).
+    let remembered = cur.device_expectation.as_ref().filter(|r| {
+        ps.running && (ps.macs.is_empty() || r.mac.as_ref().is_some_and(|m| ps.macs.contains(m)))
+    });
+    let expectation = if resolved.source == crate::speed::ExpectationSource::Device {
+        resolved
+    } else if let Some(r) = remembered {
+        r.clone()
     } else {
-        None
+        resolved
     };
+    cur.device_expectation = (ps.running
+        && expectation.source == crate::speed::ExpectationSource::Device)
+        .then(|| expectation.clone());
+    if !ps.running {
+        cur.speed_grace_used = 0;
+    }
     let min_mbps = expectation.mbps;
     let rate_mbps = match ps.rate.as_deref() {
         Some(raw) => {
@@ -277,7 +289,27 @@ async fn process_speed(
         None if state.cycles_completed > 0 => Some(false),
         other => other,
     };
-    let decision = crate::speed::decide_speed(prev_low, ps.running, rate_mbps, min_mbps);
+    let mut decision = crate::speed::decide_speed(prev_low, ps.running, rate_mbps, min_mbps);
+    if decision.fire
+        && ps.macs.is_empty()
+        && expectation.source != crate::speed::ExpectationSource::Device
+        && !cfg.expected_speeds.devices.is_empty()
+        && cur.speed_grace_used < SPEED_MAC_GRACE_CYCLES
+    {
+        cur.speed_grace_used += 1;
+        tracing::info!(
+            switch = %identity,
+            port = %ps.name,
+            rate = ?ps.rate,
+            expected_mbps = min_mbps,
+            grace_used = cur.speed_grace_used,
+            "slow link without learned MAC; alert deferred until a device rule can apply"
+        );
+        decision = crate::speed::SpeedDecision {
+            fire: false,
+            next_low: prev_low,
+        };
+    }
     if decision.next_low != cur.speed_low {
         tracing::info!(
             switch = %identity,
@@ -321,6 +353,8 @@ async fn process_speed(
             Ok(false) => {} // 4xx terminal — commit to avoid spam
             Err(err) => {
                 tracing::warn!(error = %err, switch = %identity, port = %ps.name, "speed webhook failed; will retry next cycle");
+                // Keep speed_low uncommitted for the retry, but remember the expectation.
+                state.set(key, &ps.name, cur);
                 return 0;
             }
         }
@@ -605,6 +639,7 @@ mod tests {
             healthy_reported: false,
             speed_low: None,
             device_expectation: None,
+            speed_grace_used: 0,
         };
         let evt = pick_event(
             &prev,
@@ -626,6 +661,7 @@ mod tests {
             healthy_reported: false,
             speed_low: None,
             device_expectation: None,
+            speed_grace_used: 0,
         };
         let evt = pick_event(
             &prev,
@@ -647,6 +683,7 @@ mod tests {
             healthy_reported: true,
             speed_low: None,
             device_expectation: None,
+            speed_grace_used: 0,
         };
         let evt = pick_event(
             &prev,
@@ -668,6 +705,7 @@ mod tests {
             healthy_reported: false,
             speed_low: None,
             device_expectation: None,
+            speed_grace_used: 0,
         };
         let evt = pick_event(&prev, true, 0, Duration::from_secs(900), t0());
         assert_eq!(evt, CycleEvent::None);
@@ -684,6 +722,7 @@ mod tests {
             healthy_reported: false,
             speed_low: None,
             device_expectation: None,
+            speed_grace_used: 0,
         };
         let evt = pick_event(
             &prev,

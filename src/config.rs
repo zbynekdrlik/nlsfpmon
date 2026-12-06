@@ -104,10 +104,17 @@ impl Config {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("read config: {}", path.display()))?;
         let mut cfg: Config = serde_yaml::from_str(&raw).context("parse config YAML")?;
-        cfg.expected_speeds.devices = std::mem::take(&mut cfg.expected_speeds.devices)
-            .into_iter()
-            .map(|(mac, e)| (mac.trim().to_ascii_uppercase(), e))
-            .collect();
+        let mut devices = BTreeMap::new();
+        for (mac, e) in std::mem::take(&mut cfg.expected_speeds.devices) {
+            let norm = mac.trim().to_ascii_uppercase();
+            if devices.insert(norm.clone(), e).is_some() {
+                return Err(anyhow!(
+                    "config: expected_speeds.devices: MAC {} listed twice",
+                    norm
+                ));
+            }
+        }
+        cfg.expected_speeds.devices = devices;
         cfg.validate()?;
         Ok(cfg)
     }

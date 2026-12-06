@@ -79,6 +79,8 @@ pub struct Expectation {
     /// Device name (MAC rule) or port-rule name; `None` for the global default.
     pub name: Option<String>,
     pub source: ExpectationSource,
+    /// The device MAC for a device rule.
+    pub mac: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +106,7 @@ pub fn resolve_expected(
                 mbps: d.mbps,
                 name: Some(d.name.clone()),
                 source: ExpectationSource::Device,
+                mac: Some(mac.clone()),
             };
         }
     }
@@ -117,12 +120,14 @@ pub fn resolve_expected(
             mbps: p.mbps,
             name: p.name.clone(),
             source: ExpectationSource::Port,
+            mac: None,
         };
     }
     Expectation {
         mbps: cfg.min_link_speed_mbps,
         name: None,
         source: ExpectationSource::Default,
+        mac: None,
     }
 }
 

@@ -8,12 +8,15 @@ pub struct MikrotikSource {
     /// (switch, port) already warned about as "running but no rate" — warn once until a rate
     /// shows up again, instead of every poll.
     rate_missing_warned: Mutex<HashSet<(String, String)>>,
+    /// Switches whose bridge host fetch is currently failing (warn once, info on recovery).
+    bridge_fail_warned: Mutex<HashSet<String>>,
 }
 
 impl MikrotikSource {
     pub fn new() -> Self {
         Self {
             rate_missing_warned: Mutex::new(HashSet::new()),
+            bridge_fail_warned: Mutex::new(HashSet::new()),
         }
     }
 
@@ -98,7 +101,6 @@ fn port_from_print_row(switch_name: &str, attrs: &Attrs, sfp_prefix: &str) -> Op
     })
 }
 
-/// Attach `rate` values from `/interface/ethernet/monitor once` rows to the ports.
 /// Group `/interface/bridge/host` rows into port → sorted unique non-local MACs (upper case).
 fn macs_by_port(rows: &[Attrs]) -> HashMap<String, Vec<String>> {
     let mut map: HashMap<String, Vec<String>> = HashMap::new();
@@ -156,6 +158,7 @@ async fn fetch_bridge_hosts(device: &MikrotikDevice, switch_name: &str) -> Resul
     Ok(rows)
 }
 
+/// Attach `rate` values from `/interface/ethernet/monitor once` rows to the ports.
 fn apply_rates(switch_name: &str, ports: &mut [PortStats], rates: HashMap<String, String>) {
     for p in ports.iter_mut() {
         p.rate = rates.get(&p.name).cloned();
@@ -345,9 +348,26 @@ impl PortStatsSource for MikrotikSource {
                         rows = rows.len(),
                         "bridge hosts fetched"
                     );
+                    if self
+                        .bridge_fail_warned
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(switch_name)
+                    {
+                        tracing::info!(switch = switch_name, "bridge host fetch recovered");
+                    }
                 }
                 Err(e) => {
-                    tracing::warn!(switch = switch_name, error = ?e, "bridge host fetch failed; per-device speed rules skipped this cycle")
+                    let first = self
+                        .bridge_fail_warned
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(switch_name.to_string());
+                    if first {
+                        tracing::warn!(switch = switch_name, error = ?e, "bridge host fetch failed; per-device speed rules skipped until it recovers")
+                    } else {
+                        tracing::debug!(switch = switch_name, error = ?e, "bridge host fetch still failing")
+                    }
                 }
             }
         }
