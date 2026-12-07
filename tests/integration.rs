@@ -349,6 +349,7 @@ async fn startup_summary_fires_once_after_first_cycle() {
                 device: None,
                 text: Some(text),
                 timestamp: chrono::Utc::now().to_rfc3339(),
+                ..Default::default()
             };
             if webhook.post(&event).await.is_ok() {
                 started = true;

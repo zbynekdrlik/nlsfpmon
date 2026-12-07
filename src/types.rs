@@ -15,7 +15,7 @@ pub struct PortStats {
     pub macs: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Event {
     pub event: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -38,6 +38,24 @@ pub struct Event {
     pub device: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// STP role of a bridge port (`port_blocked` / `port_unblocked`), e.g. `alternate-port`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Configured mesh node name (`mesh_fault` / `mesh_recovered`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    /// What was observed on a mesh node, e.g. `backhaul wlan0`, `missing`, `state offline`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed: Option<String>,
+    /// Mesh node `sysreport.meshtype` as reported (absent when the node is missing).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meshtype: Option<String>,
+    /// Mesh node `sysreport.backhaul` as reported (the root node reports none).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backhaul: Option<String>,
+    /// Error text for `mesh_unreachable`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     pub timestamp: String,
 }
 
@@ -92,6 +110,7 @@ mod tests {
             device: None,
             text: None,
             timestamp: "2026-05-07T11:30:00Z".into(),
+            ..Default::default()
         };
         let json = serde_json::to_value(&e).unwrap();
         assert_eq!(json["event"], "fcs_error_grew");
@@ -118,6 +137,7 @@ mod tests {
             device: None,
             text: None,
             timestamp: "2026-05-07T11:30:00Z".into(),
+            ..Default::default()
         };
         let json = serde_json::to_value(&e).unwrap();
         assert_eq!(json["event"], "port_connected");
@@ -143,6 +163,7 @@ mod tests {
             device: None,
             text: Some("🚀 nlsfpmon started\n...".into()),
             timestamp: "2026-05-07T11:30:00Z".into(),
+            ..Default::default()
         };
         let json = serde_json::to_value(&e).unwrap();
         assert_eq!(json["event"], "nlsfpmon_started");
@@ -168,6 +189,7 @@ mod tests {
             device: None,
             text: Some("🐢 Slow link".into()),
             timestamp: "2026-12-06T11:30:00Z".into(),
+            ..Default::default()
         };
         let json = serde_json::to_value(&e).unwrap();
         assert_eq!(json["event"], "port_speed_low");

@@ -347,6 +347,7 @@ async fn process_speed(
             expected: Some(crate::speed::format_mbps(min_mbps)),
             device: expectation.name.clone(),
             timestamp: Utc::now().to_rfc3339(),
+            ..Default::default()
         };
         match webhook.post(&event).await {
             Ok(true) => fired = 1,
@@ -395,6 +396,7 @@ async fn process_sfp_port(
             device: None,
             text: None,
             timestamp: Utc::now().to_rfc3339(),
+            ..Default::default()
         }),
         CycleEvent::PortConnected => Some(Event {
             event: "port_connected",
@@ -408,6 +410,7 @@ async fn process_sfp_port(
             device: None,
             text: None,
             timestamp: Utc::now().to_rfc3339(),
+            ..Default::default()
         }),
         CycleEvent::FcsErrorGrew {
             prev: p,
@@ -425,6 +428,7 @@ async fn process_sfp_port(
             device: None,
             text: None,
             timestamp: Utc::now().to_rfc3339(),
+            ..Default::default()
         }),
         CycleEvent::PortHealthyAfterReconnect => Some(Event {
             event: "port_healthy_after_reconnect",
@@ -438,6 +442,7 @@ async fn process_sfp_port(
             device: None,
             text: None,
             timestamp: Utc::now().to_rfc3339(),
+            ..Default::default()
         }),
     };
 
@@ -512,6 +517,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                 device: None,
                 text: Some(text),
                 timestamp: Utc::now().to_rfc3339(),
+                ..Default::default()
             };
             match webhook.post(&event).await {
                 Ok(_) => {

@@ -67,6 +67,7 @@ mod tests {
             device: None,
             text: None,
             timestamp: "2026-05-07T00:00:00Z".into(),
+            ..Default::default()
         }
     }
 
