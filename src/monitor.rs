@@ -261,6 +261,8 @@ pub async fn run_cycle(
                     healthy_after,
                 )
                 .await;
+            } else if ps.fcs_known {
+                fires += process_copper_fcs(&sw.name, &identity, &ps, state, webhook).await;
             }
             fires += process_speed(&sw.name, &identity, &ps, state, webhook, cfg).await;
         }
@@ -470,6 +472,54 @@ async fn process_speed(
 }
 
 /// Existing SFP logic: link up/down, FCS growth, healthy-after-reconnect. Returns 1 if posted.
+/// FCS growth check for a non-SFP port (#15). Unlike SFP ports there are no link
+/// up/down or healthy-after-reconnect alerts: devices are plugged in and out of copper
+/// ports all day. The counter is compared across cycles regardless of link state.
+/// Returns 1 if an alert was posted.
+async fn process_copper_fcs(
+    key: &str,
+    identity: &str,
+    ps: &crate::types::PortStats,
+    state: &mut State,
+    webhook: &WebhookClient,
+) -> usize {
+    let mut fires = 0;
+    let prev = state.get(key, &ps.name);
+    let decision = evaluate(prev.fcs, ps.fcs_error);
+    if let Decision::Fire {
+        prev: p,
+        new,
+        delta,
+    } = decision
+    {
+        tracing::warn!(switch = %identity, port = %ps.name, prev_fcs = p, new_fcs = new, delta, "FCS errors grew on copper port");
+        let event = Event {
+            event: "fcs_error_grew",
+            switch: Some(identity.to_string()),
+            port: Some(ps.name.clone()),
+            prev_fcs: Some(p),
+            new_fcs: Some(new),
+            delta: Some(delta),
+            timestamp: Utc::now().to_rfc3339(),
+            ..Default::default()
+        };
+        match webhook.post(&event).await {
+            Ok(true) => fires += 1,
+            Ok(false) => {} // 4xx terminal — commit to avoid spam
+            Err(err) => {
+                tracing::warn!(error = %err, switch = %identity, port = %ps.name, "webhook failed; will retry next cycle");
+                return 0;
+            }
+        }
+    } else if decision == Decision::Decreased {
+        tracing::info!(switch = %identity, port = %ps.name, prev_fcs = ?prev.fcs, new_fcs = ps.fcs_error, "FCS counter decreased (reset); re-baselining");
+    }
+    let mut next = prev;
+    next.fcs = Some(ps.fcs_error);
+    state.set(key, &ps.name, next);
+    fires
+}
+
 async fn process_sfp_port(
     key: &str,
     identity: &str,

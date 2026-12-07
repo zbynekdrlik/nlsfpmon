@@ -2,8 +2,8 @@
 
 Monitors MikroTik switches (and optionally a Cudy mesh) and fires a webhook (n8n → Discord) on:
 
-- `fcs_error_grew` — FCS error counter grew on an SFP port
-- `port_disconnected` / `port_connected` / `port_healthy_after_reconnect` — SFP link changes
+- `fcs_error_grew` — FCS error counter grew on any ethernet port (SFP or copper; a counter reset re-baselines)
+- `port_disconnected` / `port_connected` / `port_healthy_after_reconnect` — SFP link changes only (copper ports get no up/down alerts)
 - `port_speed_low` — ANY ethernet port (copper or SFP) linked up below its EXPECTED speed:
   a device rule (`expected_speeds.devices`, by MAC — used when that MAC is the only one learned
   on the port, so it follows the device between ports), else a port rule

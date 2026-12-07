@@ -118,13 +118,16 @@ fn attr<'a>(attrs: &'a Attrs, key: &str) -> Option<&'a str> {
 /// Turn one `/interface/ethernet/print stats-detail` row into a `PortStats`.
 ///
 /// Every named port is returned. SFP ports (name starts with `sfp_prefix`) need a
-/// parseable `rx-fcs-error` — without it the row is skipped, as before. Non-SFP ports
-/// are only used for the link-speed check, so a missing FCS counter is recorded as 0.
+/// parseable `rx-fcs-error` — without it the row is skipped, as before. A non-SFP port
+/// without a parseable counter is kept for the link-speed check with `fcs_known = false`
+/// (no FCS check).
 fn port_from_print_row(switch_name: &str, attrs: &Attrs, sfp_prefix: &str) -> Option<PortStats> {
     let name = attr(attrs, "name")?.to_string();
     let sfp = name.starts_with(sfp_prefix);
     let raw = attr(attrs, "rx-fcs-error");
-    let fcs = match raw.map(|s| s.parse::<u64>()) {
+    let parsed = raw.map(|s| s.parse::<u64>());
+    let fcs_known = matches!(parsed, Some(Ok(_)));
+    let fcs = match parsed {
         Some(Ok(n)) => n,
         Some(Err(e)) if sfp => {
             tracing::warn!(
@@ -152,7 +155,7 @@ fn port_from_print_row(switch_name: &str, attrs: &Attrs, sfp_prefix: &str) -> Op
     Some(PortStats {
         name,
         fcs_error: fcs,
-        fcs_known: true,
+        fcs_known,
         running,
         sfp,
         rate: None,
