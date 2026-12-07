@@ -28,8 +28,11 @@ pub struct StpDecision {
 ///
 /// * `prev_blocked` — `None` = never observed (first cycle: baseline, listed in the
 ///   startup summary instead of alerting), `Some(b)` = last known state.
-/// * `role` — `None` when RouterOS reports no role (inactive port): state unknown, kept.
+/// * `role` — `None` when RouterOS reports no role (inactive port), or `disabled-port`
+///   (link down): state unknown, kept.
 pub fn decide(prev_blocked: Option<bool>, role: Option<&str>) -> StpDecision {
+    // `disabled-port` = link down: says nothing about STP blocking, keep the state.
+    let role = role.filter(|r| !r.trim().eq_ignore_ascii_case("disabled-port"));
     let Some(role) = role else {
         return StpDecision {
             event: StpEvent::None,

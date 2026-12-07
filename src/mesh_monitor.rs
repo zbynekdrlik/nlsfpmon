@@ -13,12 +13,20 @@ use crate::webhook::WebhookClient;
 use chrono::Utc;
 use std::collections::HashMap;
 
+/// Overall limit on one antenna fetch (login + clients), so a hanging antenna cannot
+/// stall the MikroTik poll loop the mesh check rides on.
+pub const MESH_CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(40);
+/// Consecutive failed fetches before `mesh_unreachable` fires.
+const UNREACHABLE_AFTER_FAILS: u32 = 2;
+
 #[derive(Debug, Default)]
 pub struct MeshState {
     /// Node name → currently faulty.
     node_bad: HashMap<String, bool>,
     /// Antenna currently unreachable (login / fetch / parse failing).
     unreachable: Option<bool>,
+    /// Consecutive failed fetches; a single blip does not count as unreachable.
+    fail_streak: u32,
     /// Completed checks. Only check 0 (covered by the startup summary) baselines silently.
     checks_completed: u64,
 }
@@ -56,29 +64,47 @@ async fn post(webhook: &WebhookClient, event: &Event) -> Option<usize> {
     }
 }
 
-/// Like [`run_mesh_check`] with an explicit overall limit on the antenna fetch.
-pub async fn run_mesh_check_within(
-    cfg: &MeshConfig,
-    client: &CudyClient,
-    state: &mut MeshState,
-    webhook: &WebhookClient,
-    _limit: std::time::Duration,
-) -> MeshCheckResult {
-    run_mesh_check(cfg, client, state, webhook).await
-}
-
+/// One mesh check with the default overall limit [`MESH_CHECK_LIMIT`].
 pub async fn run_mesh_check(
     cfg: &MeshConfig,
     client: &CudyClient,
     state: &mut MeshState,
     webhook: &WebhookClient,
 ) -> MeshCheckResult {
+    run_mesh_check_within(cfg, client, state, webhook, MESH_CHECK_LIMIT).await
+}
+
+/// One mesh check with an explicit overall limit on the antenna fetch.
+pub async fn run_mesh_check_within(
+    cfg: &MeshConfig,
+    client: &CudyClient,
+    state: &mut MeshState,
+    webhook: &WebhookClient,
+    limit: std::time::Duration,
+) -> MeshCheckResult {
     let checked_at = Utc::now().to_rfc3339();
     let mut fires = 0;
-    let check = match client.fetch_clients().await {
+    let fetched = match tokio::time::timeout(limit, client.fetch_clients()).await {
+        Ok(r) => r,
+        Err(_) => Err(anyhow::anyhow!(
+            "no answer within {}s (login + clients)",
+            limit.as_secs_f32()
+        )),
+    };
+    let check = match fetched {
         Err(e) => {
             let err = format!("{:#}", e);
-            tracing::info!(checked_at = %checked_at, url = %client.url(), status = "unreachable", error = %err, "mesh check");
+            state.fail_streak += 1;
+            tracing::info!(checked_at = %checked_at, url = %client.url(), status = "unreachable", fail_streak = state.fail_streak, error = %err, "mesh check");
+            // After the startup baseline, one failed fetch between good checks is a blip:
+            // keep the state and only alert when the next check fails too.
+            if state.checks_completed > 0 && state.fail_streak < UNREACHABLE_AFTER_FAILS {
+                state.checks_completed += 1;
+                return MeshCheckResult {
+                    fires,
+                    check: MeshCheck::Unreachable(err),
+                };
+            }
             let prev = state.prev(state.unreachable);
             let mut commit = true;
             if transition(prev, true) == Transition::Fault {
@@ -101,6 +127,7 @@ pub async fn run_mesh_check(
             MeshCheck::Unreachable(err)
         }
         Ok(reports) => {
+            state.fail_streak = 0;
             let results = evaluate(&cfg.nodes, &reports);
             let faults = results.iter().filter(|r| !r.is_ok()).count();
             tracing::info!(
