@@ -604,11 +604,42 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         "starting monitor"
     );
     let mut summary = crate::startup::StartupSummary::new();
+    let mesh_client = match &cfg.mesh {
+        Some(m) => {
+            tracing::info!(url = %m.url, nodes = m.nodes.len(), interval_secs = m.poll_interval_secs, "mesh check enabled");
+            Some(crate::cudy::CudyClient::new(m)?)
+        }
+        None => {
+            tracing::info!("mesh check disabled (no mesh section in config)");
+            None
+        }
+    };
+    let mut mesh_state = crate::mesh_monitor::MeshState::new();
+    let mut mesh_next_due = tokio::time::Instant::now();
+    let mut first_mesh: Option<crate::mesh::MeshCheck> = None;
     loop {
         let result = run_cycle(&cfg, &mut state, source.clone(), &webhook, clock.as_ref()).await;
         tracing::debug!(fires = result.fires, "cycle complete");
 
-        if let Some(text) = summary.pending(&result.switches, &cfg) {
+        // The mesh check rides the poll loop on its own (longer) interval: it runs in the
+        // first cycle (for the startup summary), then whenever its interval has elapsed.
+        if let (Some(mesh_cfg), Some(client)) = (&cfg.mesh, &mesh_client) {
+            let now = tokio::time::Instant::now();
+            if now >= mesh_next_due {
+                mesh_next_due = now + Duration::from_secs(mesh_cfg.poll_interval_secs);
+                let r = crate::mesh_monitor::run_mesh_check(
+                    mesh_cfg,
+                    client,
+                    &mut mesh_state,
+                    &webhook,
+                )
+                .await;
+                tracing::debug!(fires = r.fires, "mesh check complete");
+                first_mesh.get_or_insert(r.check);
+            }
+        }
+
+        if let Some(text) = summary.pending(&result.switches, first_mesh.as_ref(), &cfg) {
             let event = Event {
                 event: "nlsfpmon_started",
                 switch: None,

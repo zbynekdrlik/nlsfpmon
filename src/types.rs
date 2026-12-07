@@ -215,4 +215,39 @@ mod tests {
         assert_eq!(json["port"], "ether1");
         assert!(json.get("prev_fcs").is_none());
     }
+
+    #[test]
+    fn mesh_and_stp_events_carry_only_their_fields() {
+        let e = Event {
+            event: "mesh_fault",
+            node: Some("STAGE".into()),
+            observed: Some("backhaul wlan0".into()),
+            expected: Some("meshtype wired, backhaul eth".into()),
+            meshtype: Some("wired".into()),
+            backhaul: Some("wlan0".into()),
+            text: Some("📡 Mesh — STAGE: backhaul wlan0 (expected eth)".into()),
+            timestamp: "2026-12-07T10:00:00Z".into(),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&e).unwrap();
+        assert_eq!(json["node"], "STAGE");
+        assert_eq!(json["observed"], "backhaul wlan0");
+        assert_eq!(json["backhaul"], "wlan0");
+        assert!(json.get("switch").is_none());
+        assert!(json.get("role").is_none());
+        assert!(json.get("error").is_none());
+
+        let e = Event {
+            event: "port_blocked",
+            switch: Some("router".into()),
+            port: Some("sfp-sfpplus1 FOH1 audio".into()),
+            role: Some("alternate-port".into()),
+            timestamp: "2026-12-07T10:00:00Z".into(),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&e).unwrap();
+        assert_eq!(json["role"], "alternate-port");
+        assert!(json.get("node").is_none());
+        assert!(json.get("meshtype").is_none());
+    }
 }

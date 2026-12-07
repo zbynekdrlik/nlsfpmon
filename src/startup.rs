@@ -1,4 +1,5 @@
 use crate::config::Config;
+use crate::mesh::{MeshCheck, NodeStatus};
 use crate::monitor::SwitchObservation;
 use crate::speed::{format_mbps, parse_rate_mbps, resolve_expected};
 use std::fmt::Write;
@@ -9,7 +10,11 @@ use std::fmt::Write;
 /// every running port (any type) negotiated below its expected speed (see
 /// `speed::resolve_expected`), then
 /// unreachable switches with `⚠️ ... UNREACHABLE` and the captured error.
-pub fn build_summary_text(switches: &[SwitchObservation], cfg: &Config) -> String {
+pub fn build_summary_text(
+    switches: &[SwitchObservation],
+    mesh: Option<&MeshCheck>,
+    cfg: &Config,
+) -> String {
     let total_switches = switches.len();
     let unreachable: Vec<&SwitchObservation> = switches.iter().filter(|s| !s.reachable).collect();
     let total_unreachable = unreachable.len();
@@ -78,6 +83,16 @@ pub fn build_summary_text(switches: &[SwitchObservation], cfg: &Config) -> Strin
     if !blocked.is_empty() {
         bits.push(format!("{} blocked ports", blocked.len()));
     }
+    match mesh {
+        Some(MeshCheck::Unreachable(_)) => bits.push("mesh UNREACHABLE".to_string()),
+        Some(MeshCheck::Checked(nodes)) => {
+            let faults = nodes.iter().filter(|n| !n.is_ok()).count();
+            if faults > 0 {
+                bits.push(format!("{} mesh faults", faults));
+            }
+        }
+        None => {}
+    }
     if total_unreachable > 0 {
         bits.push(format!("{} switch UNREACHABLE", total_unreachable));
     }
@@ -119,6 +134,37 @@ pub fn build_summary_text(switches: &[SwitchObservation], cfg: &Config) -> Strin
         }
         let _ = writeln!(out);
     }
+    match mesh {
+        Some(MeshCheck::Checked(nodes)) if nodes.iter().all(|n| n.is_ok()) => {
+            let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+            let _ = writeln!(out, "📡 Mesh OK — {} on cable", names.join(", "));
+            let _ = writeln!(out);
+        }
+        Some(MeshCheck::Checked(nodes)) => {
+            let _ = writeln!(out, "📡 Mesh problems");
+            for n in nodes {
+                match &n.status {
+                    NodeStatus::Ok => {
+                        let _ = writeln!(out, "   ✅ {}", n.name);
+                    }
+                    NodeStatus::Fault(o) if o == "missing" => {
+                        let _ = writeln!(out, "   ❌ {}: missing", n.name);
+                    }
+                    NodeStatus::Fault(o) => {
+                        let _ =
+                            writeln!(out, "   ❌ {}: {} (expected {})", n.name, o, n.expected());
+                    }
+                }
+            }
+            let _ = writeln!(out);
+        }
+        Some(MeshCheck::Unreachable(err)) => {
+            let _ = writeln!(out, "⚠️ Mesh UNREACHABLE");
+            let _ = writeln!(out, "   {}", err);
+            let _ = writeln!(out);
+        }
+        None => {}
+    }
     if !blocked.is_empty() || !stp_unknown.is_empty() {
         let _ = writeln!(out, "⛔ Blocked ports (STP)");
         for (sw, port, role) in &blocked {
@@ -155,13 +201,18 @@ impl StartupSummary {
     }
 
     /// Text to post after this cycle, or `None` once sent.
-    pub fn pending(&mut self, switches: &[SwitchObservation], cfg: &Config) -> Option<String> {
+    pub fn pending(
+        &mut self,
+        switches: &[SwitchObservation],
+        mesh: Option<&MeshCheck>,
+        cfg: &Config,
+    ) -> Option<String> {
         if self.sent {
             return None;
         }
         let text = self
             .text
-            .get_or_insert_with(|| build_summary_text(switches, cfg));
+            .get_or_insert_with(|| build_summary_text(switches, mesh, cfg));
         Some(text.clone())
     }
 
@@ -244,7 +295,7 @@ mod tests {
                 vec![ps("sfp1", true, 0), ps("sfp2", true, 0)],
             ),
         ];
-        let text = build_summary_text(&switches, &cfg());
+        let text = build_summary_text(&switches, None, &cfg());
         assert!(text.starts_with("🚀 nlsfpmon started"));
         assert!(text.contains("2 switches"));
         assert!(text.contains("4 SFP ports up"));
@@ -263,7 +314,7 @@ mod tests {
             None,
             vec![ps("sfp1", true, 0), ps("sfp2", false, 0)],
         )];
-        let text = build_summary_text(&switches, &cfg());
+        let text = build_summary_text(&switches, None, &cfg());
         assert!(text.contains("1 SFP ports up · 1 down"));
         assert!(text.contains("✅ sfp1 (fcs=0)"));
         assert!(text.contains("❌ sfp2 DOWN"));
@@ -275,7 +326,7 @@ mod tests {
             obs("foh1", true, None, vec![ps("sfp1", true, 0)]),
             obs("stage", false, Some("connect timeout"), vec![]),
         ];
-        let text = build_summary_text(&switches, &cfg());
+        let text = build_summary_text(&switches, None, &cfg());
         assert!(text.contains("2 switches"));
         assert!(text.contains("1 SFP ports up"));
         assert!(text.contains("1 switch UNREACHABLE"));
@@ -293,7 +344,7 @@ mod tests {
             obs("foh1", false, Some("connect timeout"), vec![]),
             obs("stage", false, Some("auth failed"), vec![]),
         ];
-        let text = build_summary_text(&switches, &cfg());
+        let text = build_summary_text(&switches, None, &cfg());
         assert!(text.contains("0 SFP ports up"));
         assert!(text.contains("2 switch UNREACHABLE"));
         assert!(text.contains("⚠️ foh1 UNREACHABLE"));
@@ -305,7 +356,7 @@ mod tests {
     #[test]
     fn summary_reachable_no_ports() {
         let switches = vec![obs("foh1", true, None, vec![])];
-        let text = build_summary_text(&switches, &cfg());
+        let text = build_summary_text(&switches, None, &cfg());
         assert!(text.contains("🟢 foh1"));
         assert!(text.contains("(no SFP ports matched prefix)"));
         assert!(text.contains("0 SFP ports up"));
@@ -339,7 +390,7 @@ mod tests {
             obs("c", false, Some("err"), vec![]),
             obs("d", false, Some("err"), vec![]),
         ];
-        let text = build_summary_text(&switches, &cfg());
+        let text = build_summary_text(&switches, None, &cfg());
         assert!(text.contains("4 switches"));
         assert!(text.contains("6 SFP ports up"));
         assert!(text.contains("2 down"));
@@ -369,7 +420,7 @@ mod tests {
                 vec![copper("ether5", true, Some("10Mbps"))],
             ),
         ];
-        let text = build_summary_text(&switches, &cfg());
+        let text = build_summary_text(&switches, None, &cfg());
         assert!(text.contains("1 SFP ports up"), "{}", text);
         assert!(!text.contains(" down"), "{}", text);
         assert!(text.contains("2 slow links"), "{}", text);
@@ -413,7 +464,7 @@ mod tests {
         ];
         let mut stage = obs("stage", true, None, vec![]);
         stage.bridge_error = Some("bridge monitor trap".into());
-        let text = build_summary_text(&[router.clone(), stage], &cfg());
+        let text = build_summary_text(&[router.clone(), stage], None, &cfg());
         assert!(text.contains("1 blocked ports"), "{}", text);
         assert!(text.contains("⛔ Blocked ports (STP)"), "{}", text);
         assert!(
@@ -429,9 +480,68 @@ mod tests {
         );
 
         router.bridge_ports.remove(0);
-        let text = build_summary_text(&[router], &cfg());
+        let text = build_summary_text(&[router], None, &cfg());
         assert!(!text.contains("⛔"), "{}", text);
         assert!(!text.contains("blocked"), "{}", text);
+    }
+
+    fn mesh_result(name: &str, status: NodeStatus) -> crate::mesh::NodeResult {
+        crate::mesh::NodeResult {
+            name: name.into(),
+            role: "wired",
+            meshtype: Some("wired".into()),
+            backhaul: Some("wlan0".into()),
+            state: Some("connected".into()),
+            status,
+        }
+    }
+
+    #[test]
+    fn summary_mesh_ok_is_one_line() {
+        let sw = vec![obs("router", true, None, vec![])];
+        let mesh = MeshCheck::Checked(vec![
+            mesh_result("FOH1", NodeStatus::Ok),
+            mesh_result("STAGE", NodeStatus::Ok),
+        ]);
+        let text = build_summary_text(&sw, Some(&mesh), &cfg());
+        assert!(
+            text.contains("📡 Mesh OK — FOH1, STAGE on cable"),
+            "{}",
+            text
+        );
+        assert!(!text.contains("mesh faults"), "{}", text);
+        assert!(!text.contains("problems"), "{}", text);
+        // Mesh not configured: no mesh line at all.
+        assert!(!build_summary_text(&sw, None, &cfg()).contains("Mesh"));
+    }
+
+    #[test]
+    fn summary_mesh_faults_and_unreachable_listed() {
+        let sw = vec![obs("router", true, None, vec![])];
+        let mesh = MeshCheck::Checked(vec![
+            mesh_result("FOH1", NodeStatus::Ok),
+            mesh_result("STAGE", NodeStatus::Fault("backhaul wlan0".into())),
+            mesh_result("FOH2", NodeStatus::Fault("missing".into())),
+        ]);
+        let text = build_summary_text(&sw, Some(&mesh), &cfg());
+        assert!(text.contains("2 mesh faults"), "{}", text);
+        assert!(text.contains("📡 Mesh problems"), "{}", text);
+        assert!(
+            text.contains("❌ STAGE: backhaul wlan0 (expected eth)"),
+            "{}",
+            text
+        );
+        assert!(text.contains("❌ FOH2: missing"), "{}", text);
+        assert!(text.contains("✅ FOH1"), "{}", text);
+
+        let down = MeshCheck::Unreachable("login rejected".into());
+        let text = build_summary_text(&sw, Some(&down), &cfg());
+        assert!(text.contains("mesh UNREACHABLE"), "{}", text);
+        assert!(
+            text.contains("⚠️ Mesh UNREACHABLE\n   login rejected"),
+            "{}",
+            text
+        );
     }
 
     #[test]
@@ -442,7 +552,7 @@ mod tests {
             None,
             vec![copper("ether1", true, Some("1Gbps"))],
         )];
-        let text = build_summary_text(&switches, &cfg());
+        let text = build_summary_text(&switches, None, &cfg());
         assert!(!text.contains("slow"), "{}", text);
         assert!(!text.contains("🐢"), "{}", text);
     }
@@ -463,13 +573,15 @@ mod tests {
             ],
         )];
         let mut s = StartupSummary::new();
-        let t0 = s.pending(&cycle0, &cfg()).expect("text on first cycle");
+        let t0 = s
+            .pending(&cycle0, None, &cfg())
+            .expect("text on first cycle");
         assert!(t0.contains("router / ether1: 100Mbps"), "{}", t0);
         // Post failed (5xx): retry must resend the cycle-0 text, not a rebuilt one.
-        let t1 = s.pending(&cycle1, &cfg()).expect("still pending");
+        let t1 = s.pending(&cycle1, None, &cfg()).expect("still pending");
         assert_eq!(t0, t1);
         s.mark_sent();
-        assert!(s.pending(&cycle1, &cfg()).is_none());
+        assert!(s.pending(&cycle1, None, &cfg()).is_none());
     }
 
     #[test]
@@ -495,7 +607,7 @@ mod tests {
                 trunk,                                              // 10G trunk at 1G
             ],
         )];
-        let text = build_summary_text(&switches, &cfg);
+        let text = build_summary_text(&switches, None, &cfg);
         assert!(text.contains("2 slow links"), "{}", text);
         assert!(!text.contains("ether2"), "{}", text);
         assert!(
