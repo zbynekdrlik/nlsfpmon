@@ -102,6 +102,7 @@ fn cfg(url: String) -> Config {
             password: "pw".into(),
             port: 8728,
         }],
+        mesh: None,
     }
 }
 
@@ -347,7 +348,7 @@ async fn startup_summary_fires_once_after_first_cycle() {
         let result =
             nlsfpmon::monitor::run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
         if !started {
-            let text = nlsfpmon::startup::build_summary_text(&result.switches, &cfg);
+            let text = nlsfpmon::startup::build_summary_text(&result.switches, None, &cfg);
             let event = nlsfpmon::types::Event {
                 event: "nlsfpmon_started",
                 switch: None,
@@ -1286,7 +1287,7 @@ async fn stp_port_blocked_at_startup_is_baseline_and_listed_in_summary() {
     let mut state = State::new();
     let first = run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
     run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
-    let text = nlsfpmon::startup::build_summary_text(&first.switches, &cfg);
+    let text = nlsfpmon::startup::build_summary_text(&first.switches, None, &cfg);
     assert!(text.contains("⛔ Blocked ports (STP)"), "{}", text);
     assert!(
         text.contains("router / ether7: role backup-port"),
