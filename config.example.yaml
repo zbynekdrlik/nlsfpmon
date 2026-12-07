@@ -19,3 +19,15 @@ expected_speeds:
     "00:1D:C1:89:F8:4A": { mbps: 100, name: dante-card }
   ports:
     - { switch: switch-1, port: sfp-sfpplus1, mbps: 10000, name: trunk }
+# Optional Cudy mesh backhaul check (omit the whole section to disable it).
+# role: root  -> OK when meshtype is "wired"
+# role: wired -> OK when meshtype is "wired", backhaul is "eth" and state is "connected"
+mesh:
+  url: http://10.77.9.198
+  username: admin
+  password: REPLACE_ME
+  poll_interval_secs: 300
+  nodes:
+    - { name: FOH1,  mac: "D4:0D:AB:03:6C:78", role: root }
+    - { name: STAGE, mac: "D4:0D:AB:03:67:04", role: wired }
+    - { name: FOH2,  mac: "D4:0D:AB:03:6F:AC", role: wired }

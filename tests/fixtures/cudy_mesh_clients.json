@@ -1,0 +1,54 @@
+[
+ {
+  "id": "000000000000",
+  "name": "FOH1",
+  "sysreport": {
+   "ipaddr": "10.77.9.198",
+   "parent": {
+    "hop": "1",
+    "macaddr": "D4:0D:AB:03:6C:78",
+    "iface": "br-lan"
+   },
+   "meshtype": "wired",
+   "macaddr": "D4:0D:AB:03:6C:78",
+   "firmware": "2.5.26",
+   "hardware": "AP3600 V1.0"
+  }
+ },
+ {
+  "id": "D40DAB036704",
+  "name": "STAGE",
+  "state": "connected",
+  "sysreport": {
+   "ipaddr": "10.77.9.200",
+   "parent": {
+    "hop": "1",
+    "macaddr": "D4:0D:AB:03:6C:78",
+    "iface": "eth1"
+   },
+   "backhaul": "eth",
+   "meshtype": "wired",
+   "macaddr": "D4:0D:AB:03:67:04",
+   "firmware": "2.5.26",
+   "hardware": "AP3600 V1.0"
+  }
+ },
+ {
+  "id": "D40DAB036FAC",
+  "name": "FOH2",
+  "state": "connected",
+  "sysreport": {
+   "ipaddr": "10.77.9.108",
+   "parent": {
+    "hop": "1",
+    "macaddr": "D4:0D:AB:03:6C:78",
+    "iface": "eth1"
+   },
+   "backhaul": "eth",
+   "meshtype": "wired",
+   "macaddr": "D4:0D:AB:03:6F:AC",
+   "firmware": "2.5.26",
+   "hardware": "AP3600 V1.0"
+  }
+ }
+]

@@ -15,7 +15,7 @@ pub struct PortStats {
     pub macs: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Event {
     pub event: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -38,7 +38,33 @@ pub struct Event {
     pub device: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// STP role of a bridge port (`port_blocked` / `port_unblocked`), e.g. `alternate-port`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Configured mesh node name (`mesh_fault` / `mesh_recovered`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    /// What was observed on a mesh node, e.g. `backhaul wlan0`, `missing`, `state offline`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed: Option<String>,
+    /// Mesh node `sysreport.meshtype` as reported (absent when the node is missing).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meshtype: Option<String>,
+    /// Mesh node `sysreport.backhaul` as reported (the root node reports none).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backhaul: Option<String>,
+    /// Error text for `mesh_unreachable`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     pub timestamp: String,
+}
+
+/// One bridge port and its current STP role (`/interface/bridge/port/monitor once`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgePortRole {
+    pub interface: String,
+    /// `designated-port`, `root-port`, `alternate-port`, ...; `None` for an inactive port.
+    pub role: Option<String>,
 }
 
 #[async_trait::async_trait]
@@ -60,6 +86,16 @@ pub trait PortStatsSource: Send + Sync {
         password: &str,
         sfp_prefix: &str,
     ) -> anyhow::Result<Vec<PortStats>>;
+
+    /// STP role of every enabled bridge port on the switch.
+    async fn bridge_port_roles(
+        &self,
+        switch_name: &str,
+        host: &str,
+        port: u16,
+        username: &str,
+        password: &str,
+    ) -> anyhow::Result<Vec<BridgePortRole>>;
 }
 
 pub trait Clock: Send + Sync {
@@ -92,6 +128,7 @@ mod tests {
             device: None,
             text: None,
             timestamp: "2026-05-07T11:30:00Z".into(),
+            ..Default::default()
         };
         let json = serde_json::to_value(&e).unwrap();
         assert_eq!(json["event"], "fcs_error_grew");
@@ -118,6 +155,7 @@ mod tests {
             device: None,
             text: None,
             timestamp: "2026-05-07T11:30:00Z".into(),
+            ..Default::default()
         };
         let json = serde_json::to_value(&e).unwrap();
         assert_eq!(json["event"], "port_connected");
@@ -143,6 +181,7 @@ mod tests {
             device: None,
             text: Some("🚀 nlsfpmon started\n...".into()),
             timestamp: "2026-05-07T11:30:00Z".into(),
+            ..Default::default()
         };
         let json = serde_json::to_value(&e).unwrap();
         assert_eq!(json["event"], "nlsfpmon_started");
@@ -168,11 +207,47 @@ mod tests {
             device: None,
             text: Some("🐢 Slow link".into()),
             timestamp: "2026-12-06T11:30:00Z".into(),
+            ..Default::default()
         };
         let json = serde_json::to_value(&e).unwrap();
         assert_eq!(json["event"], "port_speed_low");
         assert_eq!(json["rate"], "100Mbps");
         assert_eq!(json["port"], "ether1");
         assert!(json.get("prev_fcs").is_none());
+    }
+
+    #[test]
+    fn mesh_and_stp_events_carry_only_their_fields() {
+        let e = Event {
+            event: "mesh_fault",
+            node: Some("STAGE".into()),
+            observed: Some("backhaul wlan0".into()),
+            expected: Some("meshtype wired, backhaul eth".into()),
+            meshtype: Some("wired".into()),
+            backhaul: Some("wlan0".into()),
+            text: Some("📡 Mesh — STAGE: backhaul wlan0 (expected eth)".into()),
+            timestamp: "2026-12-07T10:00:00Z".into(),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&e).unwrap();
+        assert_eq!(json["node"], "STAGE");
+        assert_eq!(json["observed"], "backhaul wlan0");
+        assert_eq!(json["backhaul"], "wlan0");
+        assert!(json.get("switch").is_none());
+        assert!(json.get("role").is_none());
+        assert!(json.get("error").is_none());
+
+        let e = Event {
+            event: "port_blocked",
+            switch: Some("router".into()),
+            port: Some("sfp-sfpplus1 FOH1 audio".into()),
+            role: Some("alternate-port".into()),
+            timestamp: "2026-12-07T10:00:00Z".into(),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&e).unwrap();
+        assert_eq!(json["role"], "alternate-port");
+        assert!(json.get("node").is_none());
+        assert!(json.get("meshtype").is_none());
     }
 }

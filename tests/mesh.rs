@@ -1,0 +1,490 @@
+//! Mesh check against a fake Cudy LuCI (wiremock) and a fake webhook (wiremock).
+
+use nlsfpmon::config::{MeshConfig, MeshNodeConfig, MeshRole};
+use nlsfpmon::cudy::{CudyClient, BROWSER_USER_AGENT};
+use nlsfpmon::mesh::{MeshCheck, NodeStatus};
+use nlsfpmon::mesh_monitor::{run_mesh_check, run_mesh_check_within, MeshState};
+use nlsfpmon::webhook::WebhookClient;
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use wiremock::matchers::{body_partial_json, body_string_contains, header, method, path};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+const SAMPLE: &str = include_str!("fixtures/cudy_mesh_clients.json");
+const LOGIN_PAGE: &str = r#"<html><body><form method="post" action="/cgi-bin/luci/">
+<input type="hidden" name="_csrf" value="csrf-1">
+<input type="hidden" name="token" class="form-control" value="page-token">
+<input type="hidden" name="salt" class="form-control" value="S4LT">
+<input type="text" name="luci_username"><input type="password" name="luci_password">
+</form></body></html>"#;
+/// sha256hex(sha256hex("secret" + "S4LT") + "tok123"), computed with Python hashlib.
+const EXPECTED_HASH: &str = "eb84d45223444c77f085f9435a7784209806a7a9a24fd0dfa75cbc163cdeff1e";
+const CLIENTS: &str = "/cgi-bin/luci/admin/network/mesh/clients";
+
+/// Responds with the queued templates in order, repeating the last one.
+struct Seq(Mutex<VecDeque<ResponseTemplate>>);
+
+impl Seq {
+    fn new(items: Vec<ResponseTemplate>) -> Self {
+        Self(Mutex::new(items.into()))
+    }
+}
+
+impl Respond for Seq {
+    fn respond(&self, _req: &Request) -> ResponseTemplate {
+        let mut q = self.0.lock().unwrap();
+        if q.len() > 1 {
+            q.pop_front().unwrap()
+        } else {
+            q.front().cloned().unwrap()
+        }
+    }
+}
+
+/// The exact browser User-Agent (wiremock's `header()` splits values on commas, and the
+/// UA contains one).
+fn browser_ua(req: &Request) -> bool {
+    req.headers
+        .get("user-agent")
+        .is_some_and(|v| v.as_bytes() == BROWSER_USER_AGENT.as_bytes())
+}
+
+fn json(body: String) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_raw(body, "application/json")
+}
+
+/// The real firmware sample with one node's sysreport/state edited.
+fn sample_with(f: impl Fn(&mut Vec<serde_json::Value>)) -> String {
+    let mut v: Vec<serde_json::Value> = serde_json::from_str(SAMPLE).unwrap();
+    f(&mut v);
+    serde_json::to_string(&v).unwrap()
+}
+
+fn stage_on_wlan(v: &mut [serde_json::Value]) {
+    v[1]["sysreport"]["backhaul"] = "wlan0".into();
+}
+
+fn foh2_missing(v: &mut Vec<serde_json::Value>) {
+    v.remove(2);
+}
+
+fn mesh_cfg(url: String) -> MeshConfig {
+    MeshConfig {
+        url,
+        username: "admin".into(),
+        password: "secret".into(),
+        poll_interval_secs: 300,
+        nodes: vec![
+            MeshNodeConfig {
+                name: "FOH1".into(),
+                mac: "D4:0D:AB:03:6C:78".into(),
+                role: MeshRole::Root,
+            },
+            MeshNodeConfig {
+                name: "STAGE".into(),
+                mac: "D4:0D:AB:03:67:04".into(),
+                role: MeshRole::Wired,
+            },
+            MeshNodeConfig {
+                name: "FOH2".into(),
+                mac: "D4:0D:AB:03:6F:AC".into(),
+                role: MeshRole::Wired,
+            },
+        ],
+    }
+}
+
+/// Fake antenna: login page, token, login (only with the right hash, user, csrf, UA), and
+/// the clients endpoint (only with the session cookie + UA) serving `clients` in order.
+/// Returns the number of logins expected to be checked by the caller via `expect`.
+async fn fake_cudy(clients: Vec<ResponseTemplate>, logins: u64) -> MockServer {
+    let cudy = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/cgi-bin/luci"))
+        .and(browser_ua)
+        .respond_with(ResponseTemplate::new(403).set_body_string(LOGIN_PAGE))
+        .expect(logins)
+        .mount(&cudy)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/cgi-bin/luci/admin/get_token"))
+        .and(browser_ua)
+        .respond_with(ResponseTemplate::new(200).set_body_string("tok123"))
+        .expect(logins)
+        .mount(&cudy)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/cgi-bin/luci/"))
+        .and(browser_ua)
+        .and(body_string_contains(format!(
+            "luci_password={}",
+            EXPECTED_HASH
+        )))
+        .and(body_string_contains("luci_username=admin"))
+        .and(body_string_contains("salt=S4LT"))
+        .and(body_string_contains("token=tok123"))
+        .and(body_string_contains("_csrf=csrf-1"))
+        .and(body_string_contains("timeclock="))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "sysauth=sess1; path=/; HttpOnly")
+                .set_body_string("<html>ok</html>"),
+        )
+        .expect(logins)
+        .mount(&cudy)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(CLIENTS))
+        .and(browser_ua)
+        .and(header("cookie", "sysauth=sess1"))
+        .respond_with(Seq::new(clients))
+        .mount(&cudy)
+        .await;
+    // Without the cookie the antenna refuses — must never be hit.
+    Mock::given(method("GET"))
+        .and(path(CLIENTS))
+        .respond_with(ResponseTemplate::new(403))
+        .with_priority(10)
+        .expect(0)
+        .mount(&cudy)
+        .await;
+    cudy
+}
+
+async fn webhook_expect(server: &MockServer, body: serde_json::Value, times: u64) {
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .and(body_partial_json(body))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(times)
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn login_sends_hash_ua_and_uses_session_cookie() {
+    let cudy = fake_cudy(vec![json(SAMPLE.to_string())], 1).await;
+    let wh = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&wh)
+        .await;
+    let cfg = mesh_cfg(cudy.uri());
+    let client = CudyClient::new(&cfg).unwrap();
+    let webhook = WebhookClient::new(format!("{}/wh", wh.uri())).unwrap();
+    let mut state = MeshState::new();
+    // Two checks: the second reuses the session (one login only).
+    for _ in 0..2 {
+        let r = run_mesh_check(&cfg, &client, &mut state, &webhook).await;
+        assert_eq!(r.fires, 0);
+        match r.check {
+            MeshCheck::Checked(nodes) => {
+                assert_eq!(nodes.len(), 3);
+                assert!(nodes.iter().all(|n| n.is_ok()), "{:?}", nodes);
+            }
+            other => panic!("expected Checked, got {:?}", other),
+        }
+    }
+    cudy.verify().await;
+    wh.verify().await;
+}
+
+#[tokio::test]
+async fn mesh_fault_and_recovery_fire_on_transitions_only() {
+    let cudy = fake_cudy(
+        vec![
+            json(SAMPLE.to_string()),                // baseline: all OK
+            json(sample_with(|v| stage_on_wlan(v))), // STAGE fault
+            json(sample_with(|v| stage_on_wlan(v))), // still faulty: no repeat
+            json(sample_with(foh2_missing)),         // STAGE recovered, FOH2 missing
+            json(SAMPLE.to_string()),                // FOH2 recovered
+        ],
+        1,
+    )
+    .await;
+    let wh = MockServer::start().await;
+    webhook_expect(
+        &wh,
+        serde_json::json!({
+            "event": "mesh_fault",
+            "node": "STAGE",
+            "observed": "backhaul wlan0",
+            "expected": "meshtype wired, backhaul eth",
+            "meshtype": "wired",
+            "backhaul": "wlan0",
+            "text": "📡 Mesh — STAGE: backhaul wlan0 (expected eth)"
+        }),
+        1,
+    )
+    .await;
+    webhook_expect(
+        &wh,
+        serde_json::json!({
+            "event": "mesh_recovered",
+            "node": "STAGE",
+            "observed": "ok",
+            "backhaul": "eth",
+            "text": "✅ Mesh — STAGE: OK (meshtype wired, backhaul eth)"
+        }),
+        1,
+    )
+    .await;
+    webhook_expect(
+        &wh,
+        serde_json::json!({
+            "event": "mesh_fault",
+            "node": "FOH2",
+            "observed": "missing",
+            "text": "📡 Mesh — FOH2: missing"
+        }),
+        1,
+    )
+    .await;
+    webhook_expect(
+        &wh,
+        serde_json::json!({ "event": "mesh_recovered", "node": "FOH2" }),
+        1,
+    )
+    .await;
+    let cfg = mesh_cfg(cudy.uri());
+    let client = CudyClient::new(&cfg).unwrap();
+    let webhook = WebhookClient::new(format!("{}/wh", wh.uri())).unwrap();
+    let mut state = MeshState::new();
+    let mut fires = 0;
+    for _ in 0..5 {
+        fires += run_mesh_check(&cfg, &client, &mut state, &webhook)
+            .await
+            .fires;
+    }
+    assert_eq!(fires, 4);
+    // Every posted event carries a timestamp.
+    for req in wh.received_requests().await.unwrap() {
+        let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+        assert!(
+            v["timestamp"].as_str().is_some_and(|t| !t.is_empty()),
+            "{}",
+            v
+        );
+    }
+    wh.verify().await;
+    cudy.verify().await;
+}
+
+#[tokio::test]
+async fn fault_at_startup_is_baseline_without_alert() {
+    let cudy = fake_cudy(vec![json(sample_with(|v| stage_on_wlan(v)))], 1).await;
+    let wh = MockServer::start().await;
+    webhook_expect(&wh, serde_json::json!({ "event": "mesh_fault" }), 0).await;
+    let cfg = mesh_cfg(cudy.uri());
+    let client = CudyClient::new(&cfg).unwrap();
+    let webhook = WebhookClient::new(format!("{}/wh", wh.uri())).unwrap();
+    let mut state = MeshState::new();
+    let r = run_mesh_check(&cfg, &client, &mut state, &webhook).await;
+    let MeshCheck::Checked(nodes) = &r.check else {
+        panic!("{:?}", r.check)
+    };
+    assert_eq!(nodes[1].status, NodeStatus::Fault("backhaul wlan0".into()));
+    let text = nlsfpmon::startup::build_summary_text(&[], Some(&r.check), &{
+        let mut c: nlsfpmon::config::Config =
+            serde_yaml::from_str("webhook_url: http://x\nswitches: []\n").unwrap();
+        c.mesh = Some(cfg.clone());
+        c
+    });
+    assert!(
+        text.contains("❌ STAGE: backhaul wlan0 (expected eth)"),
+        "{}",
+        text
+    );
+    run_mesh_check(&cfg, &client, &mut state, &webhook).await;
+    wh.verify().await;
+}
+
+#[tokio::test]
+async fn expired_session_logs_in_again_once_and_retries() {
+    let cudy = fake_cudy(
+        vec![
+            json(SAMPLE.to_string()),
+            ResponseTemplate::new(403).set_body_string(LOGIN_PAGE), // session expired
+            json(SAMPLE.to_string()),
+        ],
+        2,
+    )
+    .await;
+    let wh = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&wh)
+        .await;
+    let cfg = mesh_cfg(cudy.uri());
+    let client = CudyClient::new(&cfg).unwrap();
+    let webhook = WebhookClient::new(format!("{}/wh", wh.uri())).unwrap();
+    let mut state = MeshState::new();
+    for _ in 0..2 {
+        let r = run_mesh_check(&cfg, &client, &mut state, &webhook).await;
+        assert!(matches!(r.check, MeshCheck::Checked(_)), "{:?}", r.check);
+    }
+    cudy.verify().await;
+    wh.verify().await;
+}
+
+#[tokio::test]
+async fn unreachable_alerts_once_and_recovers() {
+    let cudy = fake_cudy(
+        vec![
+            json(SAMPLE.to_string()),
+            ResponseTemplate::new(500).set_body_string("boom"),
+            ResponseTemplate::new(500).set_body_string("boom"),
+            json(SAMPLE.to_string()),
+        ],
+        1,
+    )
+    .await;
+    let wh = MockServer::start().await;
+    webhook_expect(&wh, serde_json::json!({ "event": "mesh_unreachable" }), 1).await;
+    webhook_expect(&wh, serde_json::json!({ "event": "mesh_reachable" }), 1).await;
+    let cfg = mesh_cfg(cudy.uri());
+    let client = CudyClient::new(&cfg).unwrap();
+    let webhook = WebhookClient::new(format!("{}/wh", wh.uri())).unwrap();
+    let mut state = MeshState::new();
+    let mut checks = Vec::new();
+    for _ in 0..4 {
+        checks.push(run_mesh_check(&cfg, &client, &mut state, &webhook).await);
+    }
+    let MeshCheck::Unreachable(err) = &checks[1].check else {
+        panic!("{:?}", checks[1].check)
+    };
+    assert!(err.contains("500"), "{}", err);
+    let posted: Vec<serde_json::Value> = wh
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    let down = posted
+        .iter()
+        .find(|v| v["event"] == "mesh_unreachable")
+        .unwrap();
+    assert!(down["error"].as_str().unwrap().contains("500"), "{}", down);
+    assert!(
+        down["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("⚠️ Mesh unreachable"),
+        "{}",
+        down
+    );
+    wh.verify().await;
+}
+
+#[tokio::test]
+async fn login_without_session_cookie_is_rejected() {
+    let cudy = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/cgi-bin/luci"))
+        .respond_with(ResponseTemplate::new(403).set_body_string(LOGIN_PAGE))
+        .mount(&cudy)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/cgi-bin/luci/admin/get_token"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("tok123"))
+        .mount(&cudy)
+        .await;
+    // Wrong password: the firmware answers with the login page again and no cookie.
+    Mock::given(method("POST"))
+        .and(path("/cgi-bin/luci/"))
+        .respond_with(ResponseTemplate::new(403).set_body_string(LOGIN_PAGE))
+        .mount(&cudy)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(CLIENTS))
+        .respond_with(ResponseTemplate::new(403))
+        .expect(0)
+        .mount(&cudy)
+        .await;
+    let wh = MockServer::start().await;
+    webhook_expect(&wh, serde_json::json!({ "event": "mesh_unreachable" }), 0).await;
+    let cfg = mesh_cfg(cudy.uri());
+    let client = CudyClient::new(&cfg).unwrap();
+    let webhook = WebhookClient::new(format!("{}/wh", wh.uri())).unwrap();
+    let mut state = MeshState::new();
+    // First check: baseline (startup summary), no alert.
+    let r = run_mesh_check(&cfg, &client, &mut state, &webhook).await;
+    let MeshCheck::Unreachable(err) = &r.check else {
+        panic!("{:?}", r.check)
+    };
+    assert!(err.contains("login rejected"), "{}", err);
+    cudy.verify().await;
+    wh.verify().await;
+}
+
+#[tokio::test]
+async fn single_failed_fetch_does_not_alert() {
+    // One blip (timeout, antenna busy) between good checks must not send
+    // mesh_unreachable + mesh_reachable; two consecutive failures do (see above).
+    let cudy = fake_cudy(
+        vec![
+            json(SAMPLE.to_string()),
+            ResponseTemplate::new(500).set_body_string("boom"),
+            json(SAMPLE.to_string()),
+        ],
+        1,
+    )
+    .await;
+    let wh = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&wh)
+        .await;
+    let cfg = mesh_cfg(cudy.uri());
+    let client = CudyClient::new(&cfg).unwrap();
+    let webhook = WebhookClient::new(format!("{}/wh", wh.uri())).unwrap();
+    let mut state = MeshState::new();
+    let mut checks = Vec::new();
+    for _ in 0..3 {
+        checks.push(run_mesh_check(&cfg, &client, &mut state, &webhook).await);
+    }
+    assert!(
+        matches!(checks[1].check, MeshCheck::Unreachable(_)),
+        "{:?}",
+        checks[1].check
+    );
+    wh.verify().await;
+}
+
+#[tokio::test]
+async fn slow_antenna_is_bounded_by_the_check_limit() {
+    // The mesh check runs inside the MikroTik poll loop: a hanging antenna must not
+    // stall it beyond the overall check limit.
+    let cudy = fake_cudy(
+        vec![json(SAMPLE.to_string()).set_delay(std::time::Duration::from_secs(5))],
+        1,
+    )
+    .await;
+    let wh = MockServer::start().await;
+    let cfg = mesh_cfg(cudy.uri());
+    let client = CudyClient::new(&cfg).unwrap();
+    let webhook = WebhookClient::new(format!("{}/wh", wh.uri())).unwrap();
+    let mut state = MeshState::new();
+    let started = std::time::Instant::now();
+    let r = run_mesh_check_within(
+        &cfg,
+        &client,
+        &mut state,
+        &webhook,
+        std::time::Duration::from_millis(300),
+    )
+    .await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    let MeshCheck::Unreachable(err) = &r.check else {
+        panic!("{:?}", r.check)
+    };
+    assert!(err.contains("no answer within"), "{}", err);
+}

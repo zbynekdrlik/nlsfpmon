@@ -1,6 +1,6 @@
 # nlsfpmon
 
-Monitors MikroTik switches and fires a webhook (n8n → Discord) on:
+Monitors MikroTik switches (and optionally a Cudy mesh) and fires a webhook (n8n → Discord) on:
 
 - `fcs_error_grew` — FCS error counter grew on an SFP port
 - `port_disconnected` / `port_connected` / `port_healthy_after_reconnect` — SFP link changes
@@ -13,7 +13,35 @@ Monitors MikroTik switches and fires a webhook (n8n → Discord) on:
   cycles late (the device behind it may still turn out to be a listed one). Fires on the transition (link came up slow, or rate dropped); ports already
   slow when the daemon starts are listed in the `nlsfpmon_started` summary instead.
   The rate comes from `/interface/ethernet/monitor once`.
-- `nlsfpmon_started` — one summary after the first poll cycle
+- `port_blocked` / `port_unblocked` — a bridge port on any configured switch moved into / out of
+  an STP blocking role (`alternate-port` or `backup-port`). Roles come from
+  `/interface/bridge/port/print` + `/interface/bridge/port/monitor numbers=<ids> once`; an inactive
+  port (no role) keeps its last state. A failing role fetch is logged once per switch (warn) and
+  on recovery (info). Fields: `switch`, `port`, `role`, `text`, `timestamp`.
+- `mesh_fault` / `mesh_recovered` — a Cudy mesh node (optional `mesh:` config section) is no longer
+  / again linked by cable. Rules: the `root` node needs `meshtype` `wired`; a `wired` node needs
+  `meshtype` `wired`, `backhaul` `eth` and (when reported) `state` `connected`; a node absent from
+  the mesh list is `missing`. Fields: `node`, `observed` (`backhaul wlan0`, `missing`,
+  `meshtype auto`, `state …`; `ok` on recovery), `expected`, `meshtype`, `backhaul`, `text`,
+  `timestamp`.
+- `mesh_unreachable` / `mesh_reachable` — login to or reading the mesh root failed / works again
+  (one alert per transition, not per check). Fields: `error` (unreachable only), `text`,
+  `timestamp`.
+- `nlsfpmon_started` — one summary after the first poll cycle (includes blocked STP ports and the
+  mesh state: one OK line, or the faulty nodes / unreachable antenna)
+
+All checks alert on TRANSITIONS only; what is already wrong at startup is listed in the summary.
+
+### Mesh check (Cudy AP3600)
+
+Strictly read-only. Every `mesh.poll_interval_secs` (default 300, checked at poll-cycle
+granularity) the monitor logs in to the mesh root's web UI like a browser
+(`GET /cgi-bin/luci` → hidden `_csrf`/`token`/`salt`; `POST /cgi-bin/luci/admin/get_token`;
+`POST /cgi-bin/luci/` with `luci_password = sha256hex(sha256hex(password + salt) + token)`; session
+in the `sysauth` cookie; always a browser User-Agent, otherwise the UI answers 403) and reads
+`GET /cgi-bin/luci/admin/network/mesh/clients`. An expired session is detected (403 / redirect /
+login HTML) and re-logged in once. Every check logs one info line (`mesh check`) with all nodes'
+`meshtype`/`backhaul`/`state`/status; the raw JSON is logged at debug.
 
 See `docs/superpowers/specs/2026-05-07-nlsfpmon-design.md`.
 

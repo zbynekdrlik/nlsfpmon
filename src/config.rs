@@ -53,6 +53,51 @@ pub struct PortExpectation {
     pub name: Option<String>,
 }
 
+/// Cudy mesh (AP3600) backhaul check. Optional: the check is off when the section is absent.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+pub struct MeshConfig {
+    /// Base URL of the mesh root's web UI, e.g. `http://10.77.9.198` (no trailing path).
+    pub url: String,
+    pub username: String,
+    pub password: String,
+    #[serde(default = "default_mesh_interval")]
+    pub poll_interval_secs: u64,
+    pub nodes: Vec<MeshNodeConfig>,
+}
+
+impl fmt::Debug for MeshConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MeshConfig")
+            .field("url", &self.url)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("poll_interval_secs", &self.poll_interval_secs)
+            .field("nodes", &self.nodes)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct MeshNodeConfig {
+    pub name: String,
+    /// Node MAC (`sysreport.macaddr`). Normalised to upper case on load.
+    pub mac: String,
+    pub role: MeshRole,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MeshRole {
+    /// The mesh root: OK when `meshtype` is `wired`.
+    Root,
+    /// A satellite that must be cabled: OK when `meshtype` is `wired` and `backhaul` is `eth`.
+    Wired,
+}
+
+fn default_mesh_interval() -> u64 {
+    300
+}
+
 fn is_mac(s: &str) -> bool {
     let parts: Vec<&str> = s.split(':').collect();
     parts.len() == 6
@@ -81,6 +126,9 @@ pub struct Config {
     #[serde(default)]
     pub expected_speeds: ExpectedSpeeds,
     pub switches: Vec<SwitchConfig>,
+    /// Cudy mesh backhaul check; `None` = off.
+    #[serde(default)]
+    pub mesh: Option<MeshConfig>,
 }
 
 fn default_poll_interval() -> u64 {
@@ -115,6 +163,12 @@ impl Config {
             }
         }
         cfg.expected_speeds.devices = devices;
+        if let Some(mesh) = cfg.mesh.as_mut() {
+            mesh.url = mesh.url.trim().trim_end_matches('/').to_string();
+            for n in &mut mesh.nodes {
+                n.mac = n.mac.trim().to_ascii_uppercase();
+            }
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -157,6 +211,9 @@ impl Config {
                 ));
             }
         }
+        if let Some(mesh) = &self.mesh {
+            validate_mesh(mesh)?;
+        }
         let mut seen_ports = std::collections::HashSet::new();
         for p in &self.expected_speeds.ports {
             if !self.switches.iter().any(|s| s.name == p.switch) {
@@ -182,6 +239,38 @@ impl Config {
         }
         Ok(())
     }
+}
+
+fn validate_mesh(mesh: &MeshConfig) -> Result<()> {
+    if !mesh.url.starts_with("http://") && !mesh.url.starts_with("https://") {
+        return Err(anyhow!(
+            "config: mesh.url must start with http:// or https://"
+        ));
+    }
+    if mesh.poll_interval_secs == 0 {
+        return Err(anyhow!("config: mesh.poll_interval_secs must be > 0"));
+    }
+    if mesh.nodes.is_empty() {
+        return Err(anyhow!("config: mesh.nodes is empty"));
+    }
+    let mut names = std::collections::HashSet::new();
+    let mut macs = std::collections::HashSet::new();
+    for n in &mesh.nodes {
+        if !is_mac(&n.mac) {
+            return Err(anyhow!(
+                "config: mesh.nodes {}: '{}' is not a MAC address",
+                n.name,
+                n.mac
+            ));
+        }
+        if !names.insert(&n.name) {
+            return Err(anyhow!("config: mesh.nodes: duplicate name '{}'", n.name));
+        }
+        if !macs.insert(&n.mac) {
+            return Err(anyhow!("config: mesh.nodes: duplicate MAC {}", n.mac));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -383,6 +472,86 @@ switches:
             .unwrap_err()
             .to_string();
         assert!(err.contains("listed twice"), "{}", err);
+    }
+
+    #[test]
+    fn example_config_loads_with_mesh() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.example.yaml");
+        let cfg = Config::load(&path).unwrap();
+        let mesh = cfg.mesh.expect("example has a mesh section");
+        assert_eq!(mesh.nodes.len(), 3);
+        assert_eq!(mesh.nodes[0].role, MeshRole::Root);
+    }
+
+    #[test]
+    fn mesh_absent_means_off() {
+        let yaml = r#"
+webhook_url: "https://example.com/wh"
+switches:
+  - { name: sw1, host: 10.0.0.1, username: a, password: b }
+"#;
+        assert_eq!(Config::load(write_tmp(yaml).path()).unwrap().mesh, None);
+    }
+
+    #[test]
+    fn mesh_parsed_with_defaults_and_normalised() {
+        let yaml = r#"
+webhook_url: "https://example.com/wh"
+switches:
+  - { name: sw1, host: 10.0.0.1, username: a, password: b }
+mesh:
+  url: http://10.77.9.198/
+  username: admin
+  password: secret-pw
+  nodes:
+    - { name: FOH1,  mac: "d4:0d:ab:03:6c:78", role: root }
+    - { name: STAGE, mac: "D4:0D:AB:03:67:04", role: wired }
+"#;
+        let cfg = Config::load(write_tmp(yaml).path()).unwrap();
+        let mesh = cfg.mesh.unwrap();
+        assert_eq!(mesh.url, "http://10.77.9.198");
+        assert_eq!(mesh.poll_interval_secs, 300);
+        assert_eq!(mesh.nodes[0].mac, "D4:0D:AB:03:6C:78");
+        assert_eq!(mesh.nodes[0].role, MeshRole::Root);
+        assert_eq!(mesh.nodes[1].role, MeshRole::Wired);
+        let dbg = format!("{:?}", mesh);
+        assert!(!dbg.contains("secret-pw"), "{}", dbg);
+    }
+
+    #[test]
+    fn mesh_rejects_bad_values() {
+        let head = "webhook_url: \"https://example.com/wh\"\nswitches:\n  - { name: sw1, host: 10.0.0.1, username: a, password: b }\nmesh:\n  username: a\n  password: b\n";
+        let node = "    - { name: A, mac: \"00:11:22:33:44:55\", role: root }\n";
+        assert!(
+            load_err(&format!("{}  url: ftp://x\n  nodes:\n{}", head, node)).contains("mesh.url")
+        );
+        assert!(load_err(&format!(
+            "{}  url: http://x\n  poll_interval_secs: 0\n  nodes:\n{}",
+            head, node
+        ))
+        .contains("mesh.poll_interval_secs"));
+        assert!(load_err(&format!("{}  url: http://x\n  nodes: []\n", head))
+            .contains("mesh.nodes is empty"));
+        assert!(load_err(&format!(
+            "{}  url: http://x\n  nodes:\n    - {{ name: A, mac: \"nope\", role: root }}\n",
+            head
+        ))
+        .contains("not a MAC"));
+        assert!(load_err(&format!(
+            "{}  url: http://x\n  nodes:\n{}{}",
+            head, node, node
+        ))
+        .contains("duplicate name"));
+        assert!(load_err(&format!(
+            "{}  url: http://x\n  nodes:\n{}    - {{ name: B, mac: \"00:11:22:33:44:55\", role: wired }}\n",
+            head, node
+        ))
+        .contains("duplicate MAC"));
+        assert!(load_err(&format!(
+            "{}  url: http://x\n  nodes:\n    - {{ name: A, mac: \"00:11:22:33:44:55\", role: wireless }}\n",
+            head
+        ))
+        .contains("parse config"));
     }
 
     #[test]

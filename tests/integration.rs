@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use nlsfpmon::config::{Config, SwitchConfig};
 use nlsfpmon::monitor::{run_cycle, State};
-use nlsfpmon::types::{Clock, PortStats, PortStatsSource};
+use nlsfpmon::types::{BridgePortRole, Clock, PortStats, PortStatsSource};
 use nlsfpmon::webhook::WebhookClient;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -50,6 +50,17 @@ impl PortStatsSource for MockSource {
         }
         Ok(g.remove(0))
     }
+
+    async fn bridge_port_roles(
+        &self,
+        _switch_name: &str,
+        _host: &str,
+        _port: u16,
+        _username: &str,
+        _password: &str,
+    ) -> anyhow::Result<Vec<BridgePortRole>> {
+        Ok(vec![])
+    }
 }
 
 /// Mock clock: starts at a fixed Instant; `advance` moves it forward.
@@ -91,6 +102,7 @@ fn cfg(url: String) -> Config {
             password: "pw".into(),
             port: 8728,
         }],
+        mesh: None,
     }
 }
 
@@ -336,7 +348,7 @@ async fn startup_summary_fires_once_after_first_cycle() {
         let result =
             nlsfpmon::monitor::run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
         if !started {
-            let text = nlsfpmon::startup::build_summary_text(&result.switches, &cfg);
+            let text = nlsfpmon::startup::build_summary_text(&result.switches, None, &cfg);
             let event = nlsfpmon::types::Event {
                 event: "nlsfpmon_started",
                 switch: None,
@@ -349,6 +361,7 @@ async fn startup_summary_fires_once_after_first_cycle() {
                 device: None,
                 text: Some(text),
                 timestamp: chrono::Utc::now().to_rfc3339(),
+                ..Default::default()
             };
             if webhook.post(&event).await.is_ok() {
                 started = true;
@@ -618,6 +631,17 @@ impl PortStatsSource for ScriptedSource {
             Some(p) => Ok(p),
             None => Err(anyhow::anyhow!("connect timeout")),
         }
+    }
+
+    async fn bridge_port_roles(
+        &self,
+        _switch_name: &str,
+        _host: &str,
+        _port: u16,
+        _username: &str,
+        _password: &str,
+    ) -> anyhow::Result<Vec<BridgePortRole>> {
+        Ok(vec![])
     }
 }
 
@@ -1127,5 +1151,175 @@ async fn mac_grace_resets_after_link_down() {
     for _ in 0..7 {
         run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
     }
+    server.verify().await;
+}
+
+/// Source with no ethernet ports, scripted bridge port roles per cycle (None = fetch error).
+struct StpSource {
+    roles: Mutex<Vec<Option<Vec<BridgePortRole>>>>,
+}
+
+#[async_trait]
+impl PortStatsSource for StpSource {
+    async fn fetch_identity(
+        &self,
+        _host: &str,
+        _port: u16,
+        _username: &str,
+        _password: &str,
+    ) -> anyhow::Result<String> {
+        Ok("router".into())
+    }
+
+    async fn poll(
+        &self,
+        _switch_name: &str,
+        _host: &str,
+        _port: u16,
+        _username: &str,
+        _password: &str,
+        _sfp_prefix: &str,
+    ) -> anyhow::Result<Vec<PortStats>> {
+        Ok(vec![])
+    }
+
+    async fn bridge_port_roles(
+        &self,
+        _switch_name: &str,
+        _host: &str,
+        _port: u16,
+        _username: &str,
+        _password: &str,
+    ) -> anyhow::Result<Vec<BridgePortRole>> {
+        match self.roles.lock().unwrap().remove(0) {
+            Some(r) => Ok(r),
+            None => Err(anyhow::anyhow!("bridge monitor trap")),
+        }
+    }
+}
+
+fn bp(interface: &str, role: Option<&str>) -> BridgePortRole {
+    BridgePortRole {
+        interface: interface.into(),
+        role: role.map(String::from),
+    }
+}
+
+#[tokio::test]
+async fn stp_port_turning_alternate_fires_blocked_once_then_unblocked() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .and(body_partial_json(serde_json::json!({
+            "event": "port_blocked",
+            "switch": "router",
+            "port": "sfp-sfpplus1 FOH1 audio",
+            "role": "alternate-port",
+            "text": "⛔ Blocked port — router / sfp-sfpplus1 FOH1 audio: role alternate-port"
+        })))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .and(body_partial_json(serde_json::json!({
+            "event": "port_unblocked",
+            "switch": "router",
+            "port": "sfp-sfpplus1 FOH1 audio",
+            "role": "designated-port"
+        })))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let url = format!("{}/wh", server.uri());
+    let cfg = cfg(url.clone());
+    let webhook = WebhookClient::new(url).unwrap();
+    let port = "sfp-sfpplus1 FOH1 audio";
+    let source = Arc::new(StpSource {
+        roles: Mutex::new(vec![
+            Some(vec![
+                bp(port, Some("designated-port")),
+                bp("ether2", Some("alternate-port")),
+            ]), // baseline
+            Some(vec![
+                bp(port, Some("alternate-port")),
+                bp("ether2", Some("alternate-port")),
+            ]), // blocked
+            Some(vec![bp(port, Some("alternate-port")), bp("ether2", None)]), // still blocked
+            None,                                                             // fetch error
+            Some(vec![bp(port, None)]),                                       // inactive: unknown
+            Some(vec![bp(port, Some("designated-port"))]),                    // unblocked
+        ]),
+    });
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    let mut fires = 0;
+    for _ in 0..6 {
+        let r = run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
+        fires += r.fires;
+    }
+    assert_eq!(fires, 2);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn stp_port_blocked_at_startup_is_baseline_and_listed_in_summary() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let url = format!("{}/wh", server.uri());
+    let cfg = cfg(url.clone());
+    let webhook = WebhookClient::new(url).unwrap();
+    let source = Arc::new(StpSource {
+        roles: Mutex::new(vec![
+            Some(vec![bp("ether7", Some("backup-port"))]),
+            Some(vec![bp("ether7", Some("backup-port"))]),
+        ]),
+    });
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    let first = run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
+    run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
+    let text = nlsfpmon::startup::build_summary_text(&first.switches, None, &cfg);
+    assert!(text.contains("⛔ Blocked ports (STP)"), "{}", text);
+    assert!(
+        text.contains("router / ether7: role backup-port"),
+        "{}",
+        text
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn stp_port_first_seen_blocked_after_startup_fires() {
+    // Fetch failed at startup (not in the summary), so a blocked port seen later must alert.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .and(body_partial_json(
+            serde_json::json!({ "event": "port_blocked", "port": "ether3" }),
+        ))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let url = format!("{}/wh", server.uri());
+    let cfg = cfg(url.clone());
+    let webhook = WebhookClient::new(url).unwrap();
+    let source = Arc::new(StpSource {
+        roles: Mutex::new(vec![None, Some(vec![bp("ether3", Some("alternate-port"))])]),
+    });
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    let first = run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
+    assert!(first.switches[0].bridge_error.is_some());
+    run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
     server.verify().await;
 }
