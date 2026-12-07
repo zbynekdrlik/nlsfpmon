@@ -5,9 +5,13 @@ use std::time::Instant;
 pub struct PortStats {
     pub name: String,
     pub fcs_error: u64,
+    /// RouterOS reported a parseable `rx-fcs-error` for this port. Always true for SFP
+    /// ports (rows without it are skipped); a non-SFP port without it gets no FCS check.
+    #[serde(default)]
+    pub fcs_known: bool,
     pub running: bool,
-    /// Name matched `sfp_name_prefix`: FCS + link up/down monitoring applies.
-    /// Non-SFP ports are only checked for link speed.
+    /// Name matched `sfp_name_prefix`: link up/down + healthy-after-reconnect monitoring
+    /// applies. FCS growth and link speed are checked on every port.
     pub sfp: bool,
     /// Negotiated rate as RouterOS reports it (`100Mbps`, `1Gbps`, ...); `None` if down/unknown.
     pub rate: Option<String>,
