@@ -58,6 +58,10 @@ pub struct SwitchObservation {
     pub reachable: bool,
     pub error: Option<String>,
     pub ports: Vec<crate::types::PortStats>,
+    /// STP roles of the bridge ports (empty when unreachable or the fetch failed).
+    pub bridge_ports: Vec<crate::types::BridgePortRole>,
+    /// Why the bridge port roles are unknown this cycle (switch reachable, fetch failed).
+    pub bridge_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +80,10 @@ pub struct State {
     /// Completed poll cycles. Only cycle 0 (covered by the startup summary) may silently
     /// baseline a slow port; afterwards an unseen slow port alerts.
     cycles_completed: u64,
+    /// STP blocked state per (config switch name, bridge port interface).
+    stp_blocked: HashMap<(String, String), bool>,
+    /// Config switch names whose bridge port role fetch is failing (warn once, info on recovery).
+    stp_fail_warned: std::collections::HashSet<String>,
 }
 
 impl State {
@@ -84,6 +92,8 @@ impl State {
             inner: HashMap::new(),
             warned_rates: std::collections::HashSet::new(),
             cycles_completed: 0,
+            stp_blocked: HashMap::new(),
+            stp_fail_warned: std::collections::HashSet::new(),
         }
     }
 
@@ -199,16 +209,43 @@ pub async fn run_cycle(
                     reachable: false,
                     error: Some(format!("{:#}", e)),
                     ports: vec![],
+                    bridge_ports: vec![],
+                    bridge_error: None,
                 });
                 continue;
             }
         };
+        let (bridge_ports, bridge_error) = match source
+            .bridge_port_roles(&sw.name, &sw.host, sw.port, &sw.username, &sw.password)
+            .await
+        {
+            Ok(roles) => {
+                if state.stp_fail_warned.remove(&sw.name) {
+                    tracing::info!(switch = %identity, "bridge port role fetch recovered");
+                }
+                (roles, None)
+            }
+            Err(e) => {
+                let err = format!("{:#}", e);
+                if state.stp_fail_warned.insert(sw.name.clone()) {
+                    tracing::warn!(switch = %identity, error = %err, "bridge port role fetch failed; STP check skipped until it recovers");
+                } else {
+                    tracing::debug!(switch = %identity, error = %err, "bridge port role fetch still failing");
+                }
+                (vec![], Some(err))
+            }
+        };
+        for bp in &bridge_ports {
+            fires += process_stp(&sw.name, &identity, bp, state, webhook).await;
+        }
         observations.push(SwitchObservation {
             config_name: sw.name.clone(),
             display_name: identity.clone(),
             reachable: true,
             error: None,
             ports: stats.clone(),
+            bridge_ports,
+            bridge_error,
         });
         for ps in stats {
             // Order matters: process_sfp_port writes back a copy of the whole PortState it
@@ -233,6 +270,73 @@ pub async fn run_cycle(
         fires,
         switches: observations,
     }
+}
+
+/// STP role check for one bridge port. Returns 1 if an alert was posted.
+async fn process_stp(
+    key: &str,
+    identity: &str,
+    bp: &crate::types::BridgePortRole,
+    state: &mut State,
+    webhook: &WebhookClient,
+) -> usize {
+    let k = (key.to_string(), bp.interface.clone());
+    // After the first cycle, a port never classified (switch or fetch failed at startup, or
+    // the port was inactive) is not in the startup summary: treat it as "was forwarding".
+    let prev = match state.stp_blocked.get(&k).copied() {
+        None if state.cycles_completed > 0 => Some(false),
+        other => other,
+    };
+    let decision = crate::stp::decide(prev, bp.role.as_deref());
+    if decision.next_blocked != state.stp_blocked.get(&k).copied() {
+        tracing::info!(
+            switch = %identity,
+            port = %bp.interface,
+            role = ?bp.role,
+            prev_blocked = ?prev,
+            next_blocked = ?decision.next_blocked,
+            event = ?decision.event,
+            "bridge port STP state change"
+        );
+    }
+    let role = bp.role.clone().unwrap_or_default();
+    let event = match decision.event {
+        crate::stp::StpEvent::None => None,
+        crate::stp::StpEvent::Blocked => Some(Event {
+            event: "port_blocked",
+            text: Some(crate::stp::blocked_text(identity, &bp.interface, &role)),
+            ..Default::default()
+        }),
+        crate::stp::StpEvent::Unblocked => Some(Event {
+            event: "port_unblocked",
+            text: Some(crate::stp::unblocked_text(identity, &bp.interface, &role)),
+            ..Default::default()
+        }),
+    };
+    let mut fired = 0;
+    if let Some(mut event) = event {
+        event.switch = Some(identity.to_string());
+        event.port = Some(bp.interface.clone());
+        event.role = Some(role);
+        event.timestamp = Utc::now().to_rfc3339();
+        match webhook.post(&event).await {
+            Ok(true) => fired = 1,
+            Ok(false) => {} // 4xx terminal — commit to avoid spam
+            Err(err) => {
+                tracing::warn!(error = %err, switch = %identity, port = %bp.interface, "STP webhook failed; will retry next cycle");
+                return 0;
+            }
+        }
+    }
+    match decision.next_blocked {
+        Some(b) => {
+            state.stp_blocked.insert(k, b);
+        }
+        None => {
+            state.stp_blocked.remove(&k);
+        }
+    }
+    fired
 }
 
 /// Slow-link check for one port (any port, SFP or not). Returns 1 if an alert was posted.

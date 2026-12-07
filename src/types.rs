@@ -59,6 +59,14 @@ pub struct Event {
     pub timestamp: String,
 }
 
+/// One bridge port and its current STP role (`/interface/bridge/port/monitor once`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgePortRole {
+    pub interface: String,
+    /// `designated-port`, `root-port`, `alternate-port`, ...; `None` for an inactive port.
+    pub role: Option<String>,
+}
+
 #[async_trait::async_trait]
 pub trait PortStatsSource: Send + Sync {
     async fn fetch_identity(
@@ -78,6 +86,16 @@ pub trait PortStatsSource: Send + Sync {
         password: &str,
         sfp_prefix: &str,
     ) -> anyhow::Result<Vec<PortStats>>;
+
+    /// STP role of every enabled bridge port on the switch.
+    async fn bridge_port_roles(
+        &self,
+        switch_name: &str,
+        host: &str,
+        port: u16,
+        username: &str,
+        password: &str,
+    ) -> anyhow::Result<Vec<BridgePortRole>>;
 }
 
 pub trait Clock: Send + Sync {

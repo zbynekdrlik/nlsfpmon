@@ -45,6 +45,24 @@ pub fn build_summary_text(switches: &[SwitchObservation], cfg: &Config) -> Strin
         })
         .collect();
 
+    // (switch, port, role)
+    let blocked: Vec<(&str, &str, &str)> = switches
+        .iter()
+        .flat_map(|s| s.bridge_ports.iter().map(move |b| (s, b)))
+        .filter_map(|(s, b)| {
+            let role = b.role.as_deref()?;
+            crate::stp::is_blocked(role).then_some((
+                s.display_name.as_str(),
+                b.interface.as_str(),
+                role,
+            ))
+        })
+        .collect();
+    let stp_unknown: Vec<(&str, &str)> = switches
+        .iter()
+        .filter_map(|s| Some((s.display_name.as_str(), s.bridge_error.as_deref()?)))
+        .collect();
+
     let mut out = String::with_capacity(1024);
     let _ = writeln!(out, "🚀 nlsfpmon started");
     let _ = writeln!(out);
@@ -56,6 +74,9 @@ pub fn build_summary_text(switches: &[SwitchObservation], cfg: &Config) -> Strin
     }
     if !slow.is_empty() {
         bits.push(format!("{} slow links", slow.len()));
+    }
+    if !blocked.is_empty() {
+        bits.push(format!("{} blocked ports", blocked.len()));
     }
     if total_unreachable > 0 {
         bits.push(format!("{} switch UNREACHABLE", total_unreachable));
@@ -95,6 +116,16 @@ pub fn build_summary_text(switches: &[SwitchObservation], cfg: &Config) -> Strin
                 rate,
                 format_mbps(*exp)
             );
+        }
+        let _ = writeln!(out);
+    }
+    if !blocked.is_empty() || !stp_unknown.is_empty() {
+        let _ = writeln!(out, "⛔ Blocked ports (STP)");
+        for (sw, port, role) in &blocked {
+            let _ = writeln!(out, "   {} / {}: role {}", sw, port, role);
+        }
+        for (sw, err) in &stp_unknown {
+            let _ = writeln!(out, "   ⚠️ {}: STP roles unknown ({})", sw, err);
         }
         let _ = writeln!(out);
     }
@@ -192,6 +223,8 @@ mod tests {
             reachable,
             error: error.map(String::from),
             ports,
+            bridge_ports: vec![],
+            bridge_error: None,
         }
     }
 
@@ -359,6 +392,46 @@ mod tests {
         assert!(!text.contains("ether3"), "{}", text);
         // copper ports are not listed as SFP ports
         assert!(text.contains("(no SFP ports matched prefix)"), "{}", text);
+    }
+
+    #[test]
+    fn summary_lists_blocked_ports_only_when_present() {
+        let mut router = obs("router", true, None, vec![]);
+        router.bridge_ports = vec![
+            crate::types::BridgePortRole {
+                interface: "sfp-sfpplus1 FOH1 audio".into(),
+                role: Some("alternate-port".into()),
+            },
+            crate::types::BridgePortRole {
+                interface: "ether2".into(),
+                role: Some("designated-port".into()),
+            },
+            crate::types::BridgePortRole {
+                interface: "ether3".into(),
+                role: None,
+            },
+        ];
+        let mut stage = obs("stage", true, None, vec![]);
+        stage.bridge_error = Some("bridge monitor trap".into());
+        let text = build_summary_text(&[router.clone(), stage], &cfg());
+        assert!(text.contains("1 blocked ports"), "{}", text);
+        assert!(text.contains("⛔ Blocked ports (STP)"), "{}", text);
+        assert!(
+            text.contains("router / sfp-sfpplus1 FOH1 audio: role alternate-port"),
+            "{}",
+            text
+        );
+        assert!(!text.contains("ether2"), "{}", text);
+        assert!(
+            text.contains("⚠️ stage: STP roles unknown (bridge monitor trap)"),
+            "{}",
+            text
+        );
+
+        router.bridge_ports.remove(0);
+        let text = build_summary_text(&[router], &cfg());
+        assert!(!text.contains("⛔"), "{}", text);
+        assert!(!text.contains("blocked"), "{}", text);
     }
 
     #[test]

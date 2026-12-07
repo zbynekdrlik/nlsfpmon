@@ -1,4 +1,4 @@
-use crate::types::{PortStats, PortStatsSource};
+use crate::types::{BridgePortRole, PortStats, PortStatsSource};
 use anyhow::{anyhow, Context, Result};
 use mikrotik_rs::{CommandBuilder, Event, MikrotikDevice};
 use std::collections::{HashMap, HashSet};
@@ -245,6 +245,53 @@ fn ethernet_print_command() -> mikrotik_rs::Command {
         .build()
 }
 
+/// `/interface/bridge/port/print` — `.id` is what `monitor numbers=` takes.
+fn bridge_port_print_command() -> mikrotik_rs::Command {
+    CommandBuilder::new()
+        .command("/interface/bridge/port/print")
+        .attribute(".proplist", Some(".id,interface,disabled"))
+        .build()
+}
+
+/// `/interface/bridge/port/monitor numbers=<ids> once` — one-shot, like the ethernet monitor.
+fn bridge_monitor_command(ids: &[String]) -> mikrotik_rs::Command {
+    CommandBuilder::new()
+        .command("/interface/bridge/port/monitor")
+        .attribute("numbers", Some(&ids.join(",")))
+        .flag("once")
+        .build()
+}
+
+/// Enabled bridge ports from `/interface/bridge/port/print` rows: (`.id`, interface).
+fn bridge_ports_from_print(rows: &[Attrs]) -> Vec<(String, String)> {
+    rows.iter()
+        .filter(|r| attr(r, "disabled") != Some("true"))
+        .filter_map(|r| {
+            Some((
+                attr(r, ".id")?.to_string(),
+                attr(r, "interface")?.to_string(),
+            ))
+        })
+        .collect()
+}
+
+/// Monitor rows → roles. RouterOS answers in `numbers=` order; a row without `interface`
+/// falls back to the interface requested at that position.
+fn roles_from_monitor(ports: &[(String, String)], rows: &[Attrs]) -> Vec<BridgePortRole> {
+    rows.iter()
+        .enumerate()
+        .filter_map(|(i, r)| {
+            let interface = attr(r, "interface")
+                .map(str::to_string)
+                .or_else(|| ports.get(i).map(|(_, name)| name.clone()))?;
+            let role = attr(r, "role")
+                .filter(|v| !v.is_empty())
+                .map(str::to_string);
+            Some(BridgePortRole { interface, role })
+        })
+        .collect()
+}
+
 async fn fetch_rates(
     device: &MikrotikDevice,
     switch_name: &str,
@@ -387,6 +434,40 @@ impl PortStatsSource for MikrotikSource {
             }
         }
         Ok(out)
+    }
+
+    async fn bridge_port_roles(
+        &self,
+        switch_name: &str,
+        host: &str,
+        port: u16,
+        username: &str,
+        password: &str,
+    ) -> Result<Vec<BridgePortRole>> {
+        let addr = format!("{}:{}", host, port);
+        let device = connect_device(&addr, username, password)
+            .await
+            .with_context(|| format!("connect {} ({}) for bridge ports", switch_name, addr))?;
+        let mut rx = device
+            .send_command(bridge_port_print_command())
+            .await
+            .with_context(|| format!("send /interface/bridge/port/print to {}", switch_name))?;
+        let ports = bridge_ports_from_print(
+            &collect_rows(&mut rx, switch_name, "bridge port print").await?,
+        );
+        if ports.is_empty() {
+            tracing::debug!(switch = switch_name, "no enabled bridge ports");
+            return Ok(vec![]);
+        }
+        let ids: Vec<String> = ports.iter().map(|(id, _)| id.clone()).collect();
+        let mut rx = device
+            .send_command(bridge_monitor_command(&ids))
+            .await
+            .with_context(|| format!("send /interface/bridge/port/monitor to {}", switch_name))?;
+        let rows = collect_rows(&mut rx, switch_name, "bridge port monitor").await?;
+        let roles = roles_from_monitor(&ports, &rows);
+        tracing::debug!(switch = switch_name, ports = ports.len(), roles = ?roles, "bridge port roles fetched");
+        Ok(roles)
     }
 }
 
@@ -606,6 +687,82 @@ mod tests {
             contains(data, b"=once="),
             "{:?}",
             String::from_utf8_lossy(data)
+        );
+    }
+
+    #[test]
+    fn bridge_monitor_command_is_one_shot_with_ids() {
+        let cmd = bridge_monitor_command(&["*1".to_string(), "*A".to_string()]);
+        let data = cmd.data();
+        assert!(contains(data, b"/interface/bridge/port/monitor"));
+        assert!(contains(data, b"=numbers=*1,*A"));
+        assert!(
+            contains(data, b"=once="),
+            "{:?}",
+            String::from_utf8_lossy(data)
+        );
+    }
+
+    #[test]
+    fn bridge_print_asks_for_id_and_interface() {
+        let data = bridge_port_print_command().data().to_vec();
+        assert!(contains(&data, b"/interface/bridge/port/print"));
+        assert!(contains(&data, b"=.proplist=.id,interface,disabled"));
+    }
+
+    #[test]
+    fn bridge_print_rows_skip_disabled_and_incomplete() {
+        let rows = vec![
+            row(&[
+                (".id", "*1"),
+                ("interface", "sfp-sfpplus1 FOH1 audio"),
+                ("disabled", "false"),
+            ]),
+            row(&[(".id", "*2"), ("interface", "ether2"), ("disabled", "true")]),
+            row(&[(".id", "*3")]),
+            row(&[(".id", "*4"), ("interface", "ether4")]),
+        ];
+        assert_eq!(
+            bridge_ports_from_print(&rows),
+            vec![
+                ("*1".to_string(), "sfp-sfpplus1 FOH1 audio".to_string()),
+                ("*4".to_string(), "ether4".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn monitor_rows_give_roles_and_inactive_ports_have_none() {
+        let ports = vec![
+            ("*1".to_string(), "sfp-sfpplus1 FOH1 audio".to_string()),
+            ("*4".to_string(), "ether4".to_string()),
+            ("*5".to_string(), "ether5".to_string()),
+        ];
+        let rows = vec![
+            row(&[
+                ("interface", "sfp-sfpplus1 FOH1 audio"),
+                ("role", "alternate-port"),
+            ]),
+            row(&[("interface", "ether4"), ("status", "inactive")]),
+            row(&[("role", "designated-port")]), // no interface: positional fallback
+        ];
+        let roles = roles_from_monitor(&ports, &rows);
+        assert_eq!(
+            roles,
+            vec![
+                BridgePortRole {
+                    interface: "sfp-sfpplus1 FOH1 audio".into(),
+                    role: Some("alternate-port".into())
+                },
+                BridgePortRole {
+                    interface: "ether4".into(),
+                    role: None
+                },
+                BridgePortRole {
+                    interface: "ether5".into(),
+                    role: Some("designated-port".into())
+                },
+            ]
         );
     }
 
