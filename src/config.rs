@@ -475,6 +475,15 @@ switches:
     }
 
     #[test]
+    fn example_config_loads_with_mesh() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.example.yaml");
+        let cfg = Config::load(&path).unwrap();
+        let mesh = cfg.mesh.expect("example has a mesh section");
+        assert_eq!(mesh.nodes.len(), 3);
+        assert_eq!(mesh.nodes[0].role, MeshRole::Root);
+    }
+
+    #[test]
     fn mesh_absent_means_off() {
         let yaml = r#"
 webhook_url: "https://example.com/wh"
