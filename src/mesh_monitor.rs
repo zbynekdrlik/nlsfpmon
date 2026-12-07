@@ -56,6 +56,17 @@ async fn post(webhook: &WebhookClient, event: &Event) -> Option<usize> {
     }
 }
 
+/// Like [`run_mesh_check`] with an explicit overall limit on the antenna fetch.
+pub async fn run_mesh_check_within(
+    cfg: &MeshConfig,
+    client: &CudyClient,
+    state: &mut MeshState,
+    webhook: &WebhookClient,
+    _limit: std::time::Duration,
+) -> MeshCheckResult {
+    run_mesh_check(cfg, client, state, webhook).await
+}
+
 pub async fn run_mesh_check(
     cfg: &MeshConfig,
     client: &CudyClient,

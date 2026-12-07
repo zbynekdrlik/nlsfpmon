@@ -101,6 +101,17 @@ mod tests {
     }
 
     #[test]
+    fn disabled_port_keeps_previous_state() {
+        // A link-down port may report role=disabled-port: that says nothing about STP
+        // blocking, so unplugging a blocked port must not fire `port_unblocked`.
+        for prev in [None, Some(false), Some(true)] {
+            let d = decide(prev, Some("disabled-port"));
+            assert_eq!(d.event, StpEvent::None);
+            assert_eq!(d.next_blocked, prev);
+        }
+    }
+
+    #[test]
     fn no_role_keeps_previous_state() {
         for prev in [None, Some(false), Some(true)] {
             let d = decide(prev, None);

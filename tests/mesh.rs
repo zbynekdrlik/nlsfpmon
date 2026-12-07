@@ -3,7 +3,7 @@
 use nlsfpmon::config::{MeshConfig, MeshNodeConfig, MeshRole};
 use nlsfpmon::cudy::{CudyClient, BROWSER_USER_AGENT};
 use nlsfpmon::mesh::{MeshCheck, NodeStatus};
-use nlsfpmon::mesh_monitor::{run_mesh_check, MeshState};
+use nlsfpmon::mesh_monitor::{run_mesh_check, run_mesh_check_within, MeshState};
 use nlsfpmon::webhook::WebhookClient;
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -418,4 +418,73 @@ async fn login_without_session_cookie_is_rejected() {
     assert!(err.contains("login rejected"), "{}", err);
     cudy.verify().await;
     wh.verify().await;
+}
+
+#[tokio::test]
+async fn single_failed_fetch_does_not_alert() {
+    // One blip (timeout, antenna busy) between good checks must not send
+    // mesh_unreachable + mesh_reachable; two consecutive failures do (see above).
+    let cudy = fake_cudy(
+        vec![
+            json(SAMPLE.to_string()),
+            ResponseTemplate::new(500).set_body_string("boom"),
+            json(SAMPLE.to_string()),
+        ],
+        1,
+    )
+    .await;
+    let wh = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&wh)
+        .await;
+    let cfg = mesh_cfg(cudy.uri());
+    let client = CudyClient::new(&cfg).unwrap();
+    let webhook = WebhookClient::new(format!("{}/wh", wh.uri())).unwrap();
+    let mut state = MeshState::new();
+    let mut checks = Vec::new();
+    for _ in 0..3 {
+        checks.push(run_mesh_check(&cfg, &client, &mut state, &webhook).await);
+    }
+    assert!(
+        matches!(checks[1].check, MeshCheck::Unreachable(_)),
+        "{:?}",
+        checks[1].check
+    );
+    wh.verify().await;
+}
+
+#[tokio::test]
+async fn slow_antenna_is_bounded_by_the_check_limit() {
+    // The mesh check runs inside the MikroTik poll loop: a hanging antenna must not
+    // stall it beyond the overall check limit.
+    let cudy = fake_cudy(
+        vec![json(SAMPLE.to_string()).set_delay(std::time::Duration::from_secs(5))],
+        1,
+    )
+    .await;
+    let wh = MockServer::start().await;
+    let cfg = mesh_cfg(cudy.uri());
+    let client = CudyClient::new(&cfg).unwrap();
+    let webhook = WebhookClient::new(format!("{}/wh", wh.uri())).unwrap();
+    let mut state = MeshState::new();
+    let started = std::time::Instant::now();
+    let r = run_mesh_check_within(
+        &cfg,
+        &client,
+        &mut state,
+        &webhook,
+        std::time::Duration::from_millis(300),
+    )
+    .await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    let MeshCheck::Unreachable(err) = &r.check else {
+        panic!("{:?}", r.check)
+    };
+    assert!(err.contains("no answer within"), "{}", err);
 }
