@@ -244,6 +244,7 @@ mod tests {
         PortStats {
             name: name.into(),
             fcs_error: fcs,
+            fcs_known: true,
             running,
             sfp: true,
             rate: None,
@@ -255,6 +256,7 @@ mod tests {
         PortStats {
             name: name.into(),
             fcs_error: 0,
+            fcs_known: true,
             running,
             sfp: false,
             rate: rate.map(String::from),

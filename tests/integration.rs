@@ -110,6 +110,7 @@ fn ps(name: &str, fcs: u64, running: bool) -> PortStats {
     PortStats {
         name: name.into(),
         fcs_error: fcs,
+        fcs_known: true,
         running,
         sfp: name.starts_with("sfp"),
         rate: None,
@@ -122,6 +123,7 @@ fn eth(name: &str, running: bool, rate: Option<&str>) -> PortStats {
     PortStats {
         name: name.into(),
         fcs_error: 0,
+        fcs_known: true,
         running,
         sfp: false,
         rate: rate.map(String::from),
@@ -479,6 +481,7 @@ async fn fast_link_never_fires_and_rate_drop_fires() {
     let sfp = |rate: &str| PortStats {
         name: "sfp-sfpplus1".into(),
         fcs_error: 0,
+        fcs_known: true,
         running: true,
         sfp: true,
         rate: Some(rate.into()),
@@ -945,6 +948,7 @@ async fn trunk_port_rule_10g_linking_at_1g_fires() {
     let trunk = |running: bool, rate: Option<&str>| PortStats {
         name: "sfp-sfpplus1".into(),
         fcs_error: 0,
+        fcs_known: true,
         running,
         sfp: true,
         rate: rate.map(String::from),
@@ -1321,5 +1325,95 @@ async fn stp_port_first_seen_blocked_after_startup_fires() {
     let first = run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
     assert!(first.switches[0].bridge_error.is_some());
     run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
+    server.verify().await;
+}
+
+/// Copper port with an FCS counter.
+fn eth_fcs(name: &str, fcs: u64, running: bool) -> PortStats {
+    let mut p = eth(name, running, None);
+    p.fcs_error = fcs;
+    p
+}
+
+#[tokio::test]
+async fn ethernet_fcs_growth_alerts_without_link_up_down_alerts() {
+    // #15: FCS growth is checked on every port; link up/down + healthy alerts stay
+    // SFP-only (laptops plug in and out of ethernet ports all day).
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .and(body_partial_json(serde_json::json!({
+            "event": "fcs_error_grew",
+            "switch": "snv-fast-rack",
+            "port": "ether7",
+            "prev_fcs": 1571,
+            "new_fcs": 1580,
+            "delta": 9,
+        })))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/wh"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let url = format!("{}/wh", server.uri());
+    let cfg = cfg(url.clone());
+    let webhook = WebhookClient::new(url).unwrap();
+    let source = Arc::new(MockSource::new(
+        "snv-fast-rack",
+        vec![
+            vec![eth_fcs("ether7", 1571, true)],  // baseline
+            vec![eth_fcs("ether7", 1571, false)], // unplugged: no alert
+            vec![eth_fcs("ether7", 1571, true)],  // plugged back: no alert
+            vec![eth_fcs("ether7", 1580, true)],  // growth: alert
+            vec![eth_fcs("ether7", 1580, true)],
+            vec![eth_fcs("ether7", 3, true)], // counter reset: re-baseline, no alert
+            vec![eth_fcs("ether7", 3, true)],
+        ],
+    ));
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    let mut total = 0;
+    for _ in 0..7 {
+        clock.advance(Duration::from_secs(1000));
+        total += run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock)
+            .await
+            .fires;
+    }
+    assert_eq!(total, 1);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn ethernet_without_fcs_counter_never_alerts() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let url = format!("{}/wh", server.uri());
+    let cfg = cfg(url.clone());
+    let webhook = WebhookClient::new(url).unwrap();
+    let mut unknown = eth_fcs("ether2", 0, true);
+    unknown.fcs_known = false;
+    let source = Arc::new(MockSource::new(
+        "snv-fast-rack",
+        vec![
+            vec![unknown],
+            vec![eth_fcs("ether2", 40, true)],
+            vec![eth_fcs("ether2", 40, true)],
+        ],
+    ));
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    for _ in 0..3 {
+        run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
+    }
     server.verify().await;
 }

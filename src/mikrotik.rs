@@ -152,6 +152,7 @@ fn port_from_print_row(switch_name: &str, attrs: &Attrs, sfp_prefix: &str) -> Op
     Some(PortStats {
         name,
         fcs_error: fcs,
+        fcs_known: true,
         running,
         sfp,
         rate: None,
@@ -527,6 +528,34 @@ mod tests {
         assert!(!p.sfp);
         assert!(p.running);
         assert_eq!(p.fcs_error, 0);
+        assert!(!p.fcs_known, "missing counter must not look like a real 0");
+    }
+
+    #[test]
+    fn copper_row_with_fcs_is_known() {
+        let p = port_from_print_row(
+            "sw",
+            &row(&[
+                ("name", "ether7"),
+                ("rx-fcs-error", "1571"),
+                ("running", "true"),
+            ]),
+            "sfp",
+        )
+        .unwrap();
+        assert_eq!(p.fcs_error, 1571);
+        assert!(p.fcs_known);
+        let p = port_from_print_row(
+            "sw",
+            &row(&[
+                ("name", "ether7"),
+                ("rx-fcs-error", "x"),
+                ("running", "true"),
+            ]),
+            "sfp",
+        )
+        .unwrap();
+        assert!(!p.fcs_known);
     }
 
     #[test]
