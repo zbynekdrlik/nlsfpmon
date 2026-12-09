@@ -492,3 +492,32 @@ async fn sfp_link_and_fcs_survive_failed_posts() {
     assert_eq!(r.names().await, ["fcs_error_grew foh1_id"]);
     assert!(r.cycle().await.is_empty());
 }
+
+#[tokio::test]
+async fn stp_recovery_and_duplicate_events_are_retried_after_503() {
+    let mut r = Rig::new(&["foh1", "stage"]).await;
+    r.cycle().await;
+    r.set("foh1", |d| d.stp_ok = false);
+    r.cycle().await;
+    assert_eq!(r.names().await, ["stp_unreachable foh1_id"]);
+    r.set("foh1", |d| d.stp_ok = true);
+    r.answer(&[503]);
+    for _ in 0..2 {
+        assert_eq!(r.names().await, ["stp_reachable foh1_id"]);
+    }
+    assert!(r.cycle().await.is_empty());
+
+    r.set("stage", |d| d.identity = Some("foh1_id".into()));
+    r.cycle().await;
+    r.answer(&[503]);
+    for _ in 0..2 {
+        assert_eq!(r.names().await, ["switch_duplicate foh1, stage"]);
+    }
+    assert!(r.cycle().await.is_empty());
+    r.set("stage", |d| d.identity = Some("stage_id".into()));
+    r.answer(&[503]);
+    for _ in 0..2 {
+        assert_eq!(r.names().await, ["switch_duplicate_resolved foh1, stage"]);
+    }
+    assert!(r.cycle().await.is_empty());
+}
