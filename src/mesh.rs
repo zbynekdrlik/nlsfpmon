@@ -372,6 +372,37 @@ mod tests {
     }
 
     #[test]
+    fn satellite_without_state_is_a_fault_but_root_is_not() {
+        let mac = "AA:AA:AA:AA:AA:03";
+        let reports = [report(mac, None, Some("wired"), Some("eth"))];
+        let r = evaluate_node(&node("FOH2", mac, MeshRole::Wired), &reports);
+        assert_eq!(r.status, NodeStatus::Fault("state none".into()));
+        assert_eq!(
+            fault_text(&r),
+            "📡 Mesh — FOH2: state none (expected connected)"
+        );
+        assert!(evaluate_node(&node("FOH1", mac, MeshRole::Root), &reports).is_ok());
+    }
+
+    #[test]
+    fn every_failing_aspect_is_named() {
+        let mac = "AA:AA:AA:AA:AA:03";
+        let r = evaluate_node(
+            &node("FOH2", mac, MeshRole::Wired),
+            &[report(
+                mac,
+                Some("connected"),
+                Some("auto"),
+                Some("5G WiFi"),
+            )],
+        );
+        assert_eq!(
+            fault_text(&r),
+            "📡 Mesh — FOH2: meshtype auto, backhaul 5G WiFi (expected wired, eth)"
+        );
+    }
+
+    #[test]
     fn missing_node_is_a_fault() {
         let n = node("FOH2", "AA:AA:AA:AA:AA:03", MeshRole::Wired);
         let r = evaluate_node(

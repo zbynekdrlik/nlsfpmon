@@ -55,6 +55,8 @@ pub struct SwitchObservation {
     /// Switch `name` from the config (key for expected-speed port rules).
     pub config_name: String,
     pub display_name: String,
+    /// RouterOS identity the device answered with this cycle (`None` = lookup failed).
+    pub identity: Option<String>,
     pub reachable: bool,
     pub error: Option<String>,
     pub ports: Vec<crate::types::PortStats>,
@@ -206,6 +208,7 @@ pub async fn run_cycle(
                 observations.push(SwitchObservation {
                     config_name: sw.name.clone(),
                     display_name: identity.clone(),
+                    identity: None,
                     reachable: false,
                     error: Some(format!("{:#}", e)),
                     ports: vec![],
@@ -241,6 +244,7 @@ pub async fn run_cycle(
         observations.push(SwitchObservation {
             config_name: sw.name.clone(),
             display_name: identity.clone(),
+            identity: None,
             reachable: true,
             error: None,
             ports: stats.clone(),
@@ -682,6 +686,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                     client,
                     &mut mesh_state,
                     &webhook,
+                    clock.as_ref(),
                 )
                 .await;
                 tracing::debug!(fires = r.fires, "mesh check complete");

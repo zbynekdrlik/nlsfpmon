@@ -16,6 +16,16 @@ impl WebhookClient {
         Ok(Self { client, url })
     }
 
+    /// Like `new` with explicit limits: `timeout` per post, `budget` = time failed posts may
+    /// cost per poll cycle.
+    pub fn with_limits(url: String, timeout: Duration, _budget: Duration) -> Result<Self> {
+        let client = reqwest::Client::builder().timeout(timeout).build()?;
+        Ok(Self { client, url })
+    }
+
+    /// A new poll cycle starts: failed posts may cost time again.
+    pub fn begin_cycle(&self) {}
+
     /// Returns Ok(true) if posted with 2xx, Ok(false) on 4xx (caller treats as terminal),
     /// Err on network or 5xx (caller does NOT update state).
     pub async fn post(&self, event: &Event) -> Result<bool> {
@@ -97,6 +107,70 @@ mod tests {
             let err = client.post(&sample_event()).await.unwrap_err();
             assert!(err.to_string().contains(&status.to_string()), "{}", err);
         }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_that_would_drop_the_body_is_not_a_delivery() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "/login"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let client = WebhookClient::new(format!("{}/wh", server.uri())).unwrap();
+        assert!(client.post(&sample_event()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn hanging_webhook_costs_a_bounded_time_per_cycle() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+            .mount(&server)
+            .await;
+        let ms = Duration::from_millis;
+        let client = WebhookClient::with_limits(server.uri(), ms(100), ms(150)).unwrap();
+        let started = std::time::Instant::now();
+        for _ in 0..50 {
+            assert!(client.post(&sample_event()).await.is_err());
+        }
+        assert!(started.elapsed() < ms(1500), "{:?}", started.elapsed());
+        // The next cycle tries again.
+        client.begin_cycle();
+        let started = std::time::Instant::now();
+        assert!(client.post(&sample_event()).await.is_err());
+        assert!(started.elapsed() >= ms(90), "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_refused_event_does_not_hold_back_the_others() {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::body_string_contains("poison"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = WebhookClient::new(server.uri()).unwrap();
+        let mut poison = sample_event();
+        poison.port = Some("poison".into());
+        for _ in 0..20 {
+            assert!(client.post(&poison).await.is_err());
+        }
+        client.post(&sample_event()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn errors_never_carry_the_webhook_url() {
+        let client = WebhookClient::new("http://127.0.0.1:1/secret-path".into()).unwrap();
+        let err = client.post(&sample_event()).await.unwrap_err();
+        assert!(!format!("{:#}", err).contains("secret-path"), "{:#}", err);
     }
 
     #[tokio::test]

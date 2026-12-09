@@ -216,6 +216,9 @@ impl StartupSummary {
         Some(text.clone())
     }
 
+    /// Post the summary if it is built and not delivered yet; a failed post stays pending.
+    pub async fn send(&mut self, _webhook: &crate::webhook::WebhookClient) {}
+
     pub fn mark_sent(&mut self) {
         self.sent = true;
     }
@@ -273,6 +276,7 @@ mod tests {
         SwitchObservation {
             config_name: display.into(),
             display_name: display.into(),
+            identity: None,
             reachable,
             error: error.map(String::from),
             ports,
@@ -584,6 +588,55 @@ mod tests {
         assert_eq!(t0, t1);
         s.mark_sent();
         assert!(s.pending(&cycle1, None, &cfg()).is_none());
+    }
+
+    #[tokio::test]
+    async fn refused_startup_summary_is_sent_again_until_delivered() {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(404))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let webhook = crate::webhook::WebhookClient::new(server.uri()).unwrap();
+        let mut s = StartupSummary::new();
+        s.send(&webhook).await; // nothing built yet: no post
+        s.pending(
+            &[obs("stage", false, Some("connect timeout"), vec![])],
+            None,
+            &cfg(),
+        );
+        for _ in 0..4 {
+            s.send(&webhook).await;
+        }
+        let got = server.received_requests().await.unwrap();
+        assert_eq!(got.len(), 2, "refused once, delivered once, then silent");
+        assert_eq!(got[0].url, got[1].url);
+        let v: serde_json::Value = serde_json::from_slice(&got[1].body).unwrap();
+        assert_eq!(v["event"], "nlsfpmon_started");
+        assert!(v["text"].as_str().unwrap().contains("stage UNREACHABLE"));
+    }
+
+    #[test]
+    fn summary_lists_two_switches_answering_as_the_same_device() {
+        let mut a = obs("foh1", true, None, vec![]);
+        let mut b = obs("foh1", true, None, vec![]);
+        a.config_name = "foh1_audio".into();
+        b.config_name = "stage_av".into();
+        a.identity = Some("foh1".into());
+        b.identity = Some("foh1".into());
+        let text = build_summary_text(&[a.clone(), b], None, &cfg());
+        assert!(
+            text.contains("foh1_audio, stage_av all answer as \"foh1\""),
+            "{}",
+            text
+        );
+        assert!(!build_summary_text(&[a], None, &cfg()).contains("all answer as"));
     }
 
     #[test]

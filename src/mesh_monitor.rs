@@ -8,7 +8,7 @@ use crate::mesh::{
     evaluate, fault_text, reachable_text, recovered_text, transition, unreachable_text, MeshCheck,
     NodeResult, NodeStatus, Transition,
 };
-use crate::types::Event;
+use crate::types::{Clock, Event};
 use crate::webhook::WebhookClient;
 use chrono::Utc;
 use std::collections::HashMap;
@@ -74,8 +74,9 @@ pub async fn run_mesh_check(
     client: &CudyClient,
     state: &mut MeshState,
     webhook: &WebhookClient,
+    clock: &dyn Clock,
 ) -> MeshCheckResult {
-    run_mesh_check_within(cfg, client, state, webhook, MESH_CHECK_LIMIT).await
+    run_mesh_check_within(cfg, client, state, webhook, clock, MESH_CHECK_LIMIT).await
 }
 
 /// One mesh check with an explicit overall limit on the antenna fetch.
@@ -84,6 +85,7 @@ pub async fn run_mesh_check_within(
     client: &CudyClient,
     state: &mut MeshState,
     webhook: &WebhookClient,
+    _clock: &dyn Clock,
     limit: std::time::Duration,
 ) -> MeshCheckResult {
     let checked_at = Utc::now().to_rfc3339();
