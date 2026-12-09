@@ -721,7 +721,7 @@ async fn answer_without_the_root_is_a_failed_check_not_missing_nodes() {
     };
     let p = posts(vec![good(), json("[]".into()), good()], 2, vec![]).await;
     assert!(p.is_empty(), "{:?}", p);
-    let p = posts(vec![good(), json("[]".into()), rootless()], 3, vec![]).await;
+    let p = posts(vec![good(), json("[]".into()), rootless()], 2, vec![]).await;
     assert_eq!(events(&p), ["mesh_unreachable"]);
     assert!(
         p[0]["error"].as_str().unwrap().contains("FOH1"),
