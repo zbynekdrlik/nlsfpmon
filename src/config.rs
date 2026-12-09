@@ -56,7 +56,7 @@ pub struct PortExpectation {
 /// Cudy mesh (AP3600) backhaul check. Optional: the check is off when the section is absent.
 #[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct MeshConfig {
-    /// Base URL of the mesh root's web UI, e.g. `http://10.77.9.198` (no trailing path).
+    /// Base URL of the mesh root's web UI, e.g. `http://cudy-foh1.lan` (no trailing path).
     pub url: String,
     pub username: String,
     pub password: String,

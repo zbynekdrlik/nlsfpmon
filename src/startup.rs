@@ -2,6 +2,8 @@ use crate::config::Config;
 use crate::mesh::{MeshCheck, NodeStatus};
 use crate::monitor::SwitchObservation;
 use crate::speed::{format_mbps, parse_rate_mbps, resolve_expected};
+use crate::types::Event;
+use crate::webhook::WebhookClient;
 use std::fmt::Write;
 
 /// Build the multi-line Discord text for an `nlsfpmon_started` event.
@@ -115,7 +117,11 @@ pub fn build_summary_text(
         }
         let _ = writeln!(out);
     }
-    if !slow.is_empty() {
+    let rates_unknown: Vec<(&str, &str)> = switches
+        .iter()
+        .filter_map(|s| Some((s.display_name.as_str(), s.rate_error.as_deref()?)))
+        .collect();
+    if !slow.is_empty() || !rates_unknown.is_empty() {
         let _ = writeln!(out, "🐢 Slow links (below expected speed)");
         for (sw, port, name, rate, exp) in &slow {
             let dev = name
@@ -131,6 +137,9 @@ pub fn build_summary_text(
                 rate,
                 format_mbps(*exp)
             );
+        }
+        for (sw, err) in &rates_unknown {
+            let _ = writeln!(out, "   ⚠️ {}: link speeds unknown ({})", sw, err);
         }
         let _ = writeln!(out);
     }
@@ -175,6 +184,15 @@ pub fn build_summary_text(
         }
         let _ = writeln!(out);
     }
+    for (identity, members) in crate::switch_health::duplicate_identities(switches) {
+        let _ = writeln!(out, "⚠️ Same switch twice (wrong DNS name?)");
+        let _ = writeln!(
+            out,
+            "   {}",
+            crate::switch_health::duplicate_error(&members, &identity)
+        );
+        let _ = writeln!(out);
+    }
     for sw in unreachable {
         let _ = writeln!(out, "⚠️ {} UNREACHABLE", sw.display_name);
         if let Some(e) = &sw.error {
@@ -186,38 +204,20 @@ pub fn build_summary_text(
     out.trim_end().to_string()
 }
 
-/// The `nlsfpmon_started` message, built ONCE from the first cycle (the cycle whose slow
-/// ports are baselined) and resent unchanged if posting fails, so a retry never drops a
-/// baselined port or lists a port that already got its own alert.
-#[derive(Debug, Default)]
-pub struct StartupSummary {
-    text: Option<String>,
-    sent: bool,
-}
-
-impl StartupSummary {
-    pub fn new() -> Self {
-        Self::default()
+/// Post the `nlsfpmon_started` summary if there is an undelivered one; a failed post keeps it.
+pub async fn send_summary(unsent: &mut Option<String>, webhook: &WebhookClient) {
+    if unsent.is_none() {
+        return;
     }
-
-    /// Text to post after this cycle, or `None` once sent.
-    pub fn pending(
-        &mut self,
-        switches: &[SwitchObservation],
-        mesh: Option<&MeshCheck>,
-        cfg: &Config,
-    ) -> Option<String> {
-        if self.sent {
-            return None;
-        }
-        let text = self
-            .text
-            .get_or_insert_with(|| build_summary_text(switches, mesh, cfg));
-        Some(text.clone())
-    }
-
-    pub fn mark_sent(&mut self) {
-        self.sent = true;
+    let event = Event {
+        event: "nlsfpmon_started",
+        text: unsent.clone(),
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        ..Default::default()
+    };
+    if webhook.post(&event).await.is_ok() {
+        *unsent = None;
+        tracing::info!("startup summary posted");
     }
 }
 
@@ -273,11 +273,13 @@ mod tests {
         SwitchObservation {
             config_name: display.into(),
             display_name: display.into(),
+            identity: None,
             reachable,
             error: error.map(String::from),
             ports,
             bridge_ports: vec![],
             bridge_error: None,
+            rate_error: None,
         }
     }
 
@@ -559,31 +561,65 @@ mod tests {
         assert!(!text.contains("🐢"), "{}", text);
     }
 
-    #[test]
-    fn startup_summary_text_frozen_from_first_cycle_until_sent() {
-        let mut first_sw = copper("ether1", true, Some("100Mbps"));
-        first_sw.name = "ether1".into();
-        let cycle0 = vec![obs("router", true, None, vec![first_sw])];
-        // Later cycle: rate unknown, different port slow.
-        let cycle1 = vec![obs(
-            "router",
-            true,
+    #[tokio::test]
+    async fn refused_startup_summary_is_sent_again_until_delivered() {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(404))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let webhook = crate::webhook::WebhookClient::new(server.uri()).unwrap();
+        let mut unsent = None;
+        send_summary(&mut unsent, &webhook).await; // nothing built yet: no post
+        unsent = Some(build_summary_text(
+            &[obs("stage", false, Some("connect timeout"), vec![])],
             None,
-            vec![
-                copper("ether1", true, None),
-                copper("ether2", true, Some("10Mbps")),
-            ],
-        )];
-        let mut s = StartupSummary::new();
-        let t0 = s
-            .pending(&cycle0, None, &cfg())
-            .expect("text on first cycle");
-        assert!(t0.contains("router / ether1: 100Mbps"), "{}", t0);
-        // Post failed (5xx): retry must resend the cycle-0 text, not a rebuilt one.
-        let t1 = s.pending(&cycle1, None, &cfg()).expect("still pending");
-        assert_eq!(t0, t1);
-        s.mark_sent();
-        assert!(s.pending(&cycle1, None, &cfg()).is_none());
+            &cfg(),
+        ));
+        for _ in 0..4 {
+            send_summary(&mut unsent, &webhook).await;
+        }
+        let got = server.received_requests().await.unwrap();
+        assert_eq!(got.len(), 2, "refused once, delivered once, then silent");
+        assert_eq!(got[0].url, got[1].url);
+        let v: serde_json::Value = serde_json::from_slice(&got[1].body).unwrap();
+        assert_eq!(v["event"], "nlsfpmon_started");
+        assert!(v["text"].as_str().unwrap().contains("stage UNREACHABLE"));
+    }
+
+    #[test]
+    fn summary_says_when_link_speeds_are_unknown() {
+        let mut a = obs("foh1", true, None, vec![]);
+        a.rate_error = Some("trap".into());
+        let text = build_summary_text(&[a], None, &cfg());
+        assert!(
+            text.contains("⚠️ foh1: link speeds unknown (trap)"),
+            "{}",
+            text
+        );
+    }
+
+    #[test]
+    fn summary_lists_two_switches_answering_as_the_same_device() {
+        let mut a = obs("foh1", true, None, vec![]);
+        let mut b = obs("foh1", true, None, vec![]);
+        a.config_name = "foh1_audio".into();
+        b.config_name = "stage_av".into();
+        a.identity = Some("foh1".into());
+        b.identity = Some("foh1".into());
+        let text = build_summary_text(&[a.clone(), b], None, &cfg());
+        assert!(
+            text.contains("foh1_audio, stage_av all answer as \"foh1\""),
+            "{}",
+            text
+        );
+        assert!(!build_summary_text(&[a], None, &cfg()).contains("all answer as"));
     }
 
     #[test]

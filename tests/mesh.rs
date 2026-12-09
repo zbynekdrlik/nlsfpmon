@@ -4,6 +4,7 @@ use nlsfpmon::config::{MeshConfig, MeshNodeConfig, MeshRole};
 use nlsfpmon::cudy::{CudyClient, BROWSER_USER_AGENT};
 use nlsfpmon::mesh::{MeshCheck, NodeStatus};
 use nlsfpmon::mesh_monitor::{run_mesh_check, run_mesh_check_within, MeshState};
+use nlsfpmon::types::{Clock, SystemClock};
 use nlsfpmon::webhook::WebhookClient;
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -20,6 +21,24 @@ const LOGIN_PAGE: &str = r#"<html><body><form method="post" action="/cgi-bin/luc
 /// sha256hex(sha256hex("secret" + "S4LT") + "tok123"), computed with Python hashlib.
 const EXPECTED_HASH: &str = "eb84d45223444c77f085f9435a7784209806a7a9a24fd0dfa75cbc163cdeff1e";
 const CLIENTS: &str = "/cgi-bin/luci/admin/network/mesh/clients";
+
+struct TestClock(Mutex<std::time::Instant>);
+
+impl TestClock {
+    fn new() -> Self {
+        Self(Mutex::new(std::time::Instant::now()))
+    }
+
+    fn advance(&self, secs: u64) {
+        *self.0.lock().unwrap() += std::time::Duration::from_secs(secs);
+    }
+}
+
+impl Clock for TestClock {
+    fn now(&self) -> std::time::Instant {
+        *self.0.lock().unwrap()
+    }
+}
 
 /// Responds with the queued templates in order, repeating the last one.
 struct Seq(Mutex<VecDeque<ResponseTemplate>>);
@@ -176,7 +195,7 @@ async fn login_sends_hash_ua_and_uses_session_cookie() {
     let mut state = MeshState::new();
     // Two checks: the second reuses the session (one login only).
     for _ in 0..2 {
-        let r = run_mesh_check(&cfg, &client, &mut state, &webhook).await;
+        let r = run_mesh_check(&cfg, &client, &mut state, &webhook, &SystemClock).await;
         assert_eq!(r.fires, 0);
         match r.check {
             MeshCheck::Checked(nodes) => {
@@ -253,7 +272,7 @@ async fn mesh_fault_and_recovery_fire_on_transitions_only() {
     let mut state = MeshState::new();
     let mut fires = 0;
     for _ in 0..5 {
-        fires += run_mesh_check(&cfg, &client, &mut state, &webhook)
+        fires += run_mesh_check(&cfg, &client, &mut state, &webhook, &SystemClock)
             .await
             .fires;
     }
@@ -280,7 +299,7 @@ async fn fault_at_startup_is_baseline_without_alert() {
     let client = CudyClient::new(&cfg).unwrap();
     let webhook = WebhookClient::new(format!("{}/wh", wh.uri())).unwrap();
     let mut state = MeshState::new();
-    let r = run_mesh_check(&cfg, &client, &mut state, &webhook).await;
+    let r = run_mesh_check(&cfg, &client, &mut state, &webhook, &SystemClock).await;
     let MeshCheck::Checked(nodes) = &r.check else {
         panic!("{:?}", r.check)
     };
@@ -296,7 +315,7 @@ async fn fault_at_startup_is_baseline_without_alert() {
         "{}",
         text
     );
-    run_mesh_check(&cfg, &client, &mut state, &webhook).await;
+    run_mesh_check(&cfg, &client, &mut state, &webhook, &SystemClock).await;
     wh.verify().await;
 }
 
@@ -322,7 +341,7 @@ async fn expired_session_logs_in_again_once_and_retries() {
     let webhook = WebhookClient::new(format!("{}/wh", wh.uri())).unwrap();
     let mut state = MeshState::new();
     for _ in 0..2 {
-        let r = run_mesh_check(&cfg, &client, &mut state, &webhook).await;
+        let r = run_mesh_check(&cfg, &client, &mut state, &webhook, &SystemClock).await;
         assert!(matches!(r.check, MeshCheck::Checked(_)), "{:?}", r.check);
     }
     cudy.verify().await;
@@ -338,7 +357,7 @@ async fn unreachable_alerts_once_and_recovers() {
             ResponseTemplate::new(500).set_body_string("boom"),
             json(SAMPLE.to_string()),
         ],
-        1,
+        3, // every failed clients fetch forces a fresh login on the next check
     )
     .await;
     let wh = MockServer::start().await;
@@ -349,8 +368,8 @@ async fn unreachable_alerts_once_and_recovers() {
     let webhook = WebhookClient::new(format!("{}/wh", wh.uri())).unwrap();
     let mut state = MeshState::new();
     let mut checks = Vec::new();
-    for _ in 0..4 {
-        checks.push(run_mesh_check(&cfg, &client, &mut state, &webhook).await);
+    for _ in 0..5 {
+        checks.push(run_mesh_check(&cfg, &client, &mut state, &webhook, &SystemClock).await);
     }
     let MeshCheck::Unreachable(err) = &checks[1].check else {
         panic!("{:?}", checks[1].check)
@@ -411,7 +430,7 @@ async fn login_without_session_cookie_is_rejected() {
     let webhook = WebhookClient::new(format!("{}/wh", wh.uri())).unwrap();
     let mut state = MeshState::new();
     // First check: baseline (startup summary), no alert.
-    let r = run_mesh_check(&cfg, &client, &mut state, &webhook).await;
+    let r = run_mesh_check(&cfg, &client, &mut state, &webhook, &SystemClock).await;
     let MeshCheck::Unreachable(err) = &r.check else {
         panic!("{:?}", r.check)
     };
@@ -430,7 +449,7 @@ async fn single_failed_fetch_does_not_alert() {
             ResponseTemplate::new(500).set_body_string("boom"),
             json(SAMPLE.to_string()),
         ],
-        1,
+        2, // the failed fetch forces a fresh login
     )
     .await;
     let wh = MockServer::start().await;
@@ -445,7 +464,7 @@ async fn single_failed_fetch_does_not_alert() {
     let mut state = MeshState::new();
     let mut checks = Vec::new();
     for _ in 0..3 {
-        checks.push(run_mesh_check(&cfg, &client, &mut state, &webhook).await);
+        checks.push(run_mesh_check(&cfg, &client, &mut state, &webhook, &SystemClock).await);
     }
     assert!(
         matches!(checks[1].check, MeshCheck::Unreachable(_)),
@@ -475,6 +494,7 @@ async fn slow_antenna_is_bounded_by_the_check_limit() {
         &client,
         &mut state,
         &webhook,
+        &SystemClock,
         std::time::Duration::from_millis(300),
     )
     .await;
@@ -507,7 +527,7 @@ async fn url_by_dns_name_sends_the_antennas_own_host_name() {
     let cfg = mesh_cfg(format!("http://localhost:{}", cudy.address().port()));
     let client = CudyClient::new(&cfg).unwrap();
     let webhook = WebhookClient::new(format!("{}/wh", wh.uri())).unwrap();
-    let r = run_mesh_check(&cfg, &client, &mut MeshState::new(), &webhook).await;
+    let r = run_mesh_check(&cfg, &client, &mut MeshState::new(), &webhook, &SystemClock).await;
     assert!(matches!(r.check, MeshCheck::Checked(_)), "{:?}", r.check);
 }
 
@@ -525,11 +545,13 @@ async fn unreachable_says_nobody_watches_and_repeats_hourly() {
     let good_client = CudyClient::new(&mesh_cfg(good.uri())).unwrap();
     let client = CudyClient::new(&cfg).unwrap();
     let webhook = WebhookClient::new(format!("{}/wh", wh.uri())).unwrap();
+    let clock = TestClock::new();
     let mut state = MeshState::new();
-    run_mesh_check(&cfg, &good_client, &mut state, &webhook).await;
+    run_mesh_check(&cfg, &good_client, &mut state, &webhook, &clock).await;
     let mut fired_at = Vec::new();
     for n in 1..=27 {
-        if run_mesh_check(&cfg, &client, &mut state, &webhook)
+        clock.advance(300);
+        if run_mesh_check(&cfg, &client, &mut state, &webhook, &clock)
             .await
             .fires
             > 0
@@ -555,10 +577,12 @@ async fn unreachable_since_startup_is_reminded_too() {
     let cfg = mesh_cfg(cudy.uri());
     let client = CudyClient::new(&cfg).unwrap();
     let webhook = WebhookClient::new(format!("{}/wh", wh.uri())).unwrap();
+    let clock = TestClock::new();
     let mut state = MeshState::new();
     let mut fired_at = Vec::new();
     for n in 1..=14 {
-        if run_mesh_check(&cfg, &client, &mut state, &webhook)
+        clock.advance(300);
+        if run_mesh_check(&cfg, &client, &mut state, &webhook, &clock)
             .await
             .fires
             > 0
@@ -568,4 +592,167 @@ async fn unreachable_since_startup_is_reminded_too() {
     }
     assert_eq!(fired_at, vec![13]);
     wh.verify().await;
+}
+
+/// Run one check per clients answer (300 s apart) against a webhook that answers `codes` in
+/// order (then 200). Returns every posted event with the code it got.
+async fn posts(
+    clients: Vec<ResponseTemplate>,
+    logins: u64,
+    codes: Vec<u16>,
+) -> Vec<serde_json::Value> {
+    let checks = clients.len();
+    let cudy = fake_cudy(clients, logins).await;
+    let wh = MockServer::start().await;
+    let mut answers: Vec<_> = codes.into_iter().map(ResponseTemplate::new).collect();
+    answers.push(ResponseTemplate::new(200));
+    Mock::given(method("POST"))
+        .respond_with(Seq::new(answers))
+        .mount(&wh)
+        .await;
+    let cfg = mesh_cfg(cudy.uri());
+    let client = CudyClient::new(&cfg).unwrap();
+    let webhook = WebhookClient::new(wh.uri()).unwrap();
+    let clock = TestClock::new();
+    let mut state = MeshState::new();
+    for _ in 0..checks {
+        run_mesh_check(&cfg, &client, &mut state, &webhook, &clock).await;
+        clock.advance(300);
+    }
+    wh.received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect()
+}
+
+fn events(posts: &[serde_json::Value]) -> Vec<&str> {
+    posts.iter().map(|p| p["event"].as_str().unwrap()).collect()
+}
+
+fn good() -> ResponseTemplate {
+    json(SAMPLE.to_string())
+}
+
+fn boom() -> ResponseTemplate {
+    ResponseTemplate::new(500).set_body_string("boom")
+}
+
+#[tokio::test]
+async fn mesh_fault_is_retried_after_503_and_404() {
+    let bad = || json(sample_with(|v| stage_on_wlan(v)));
+    let p = posts(vec![good(), bad(), bad(), bad(), bad()], 1, vec![503, 404]).await;
+    assert_eq!(events(&p), ["mesh_fault"; 3]);
+}
+
+#[tokio::test]
+async fn mesh_unreachable_and_reachable_are_retried_after_503() {
+    let p = posts(
+        vec![
+            good(),
+            boom(),
+            boom(),
+            boom(),
+            boom(),
+            good(),
+            good(),
+            good(),
+        ],
+        5,
+        vec![503, 200, 503],
+    )
+    .await;
+    assert_eq!(
+        events(&p),
+        [
+            "mesh_unreachable", // 503
+            "mesh_unreachable",
+            "mesh_reachable", // 503
+            "mesh_reachable"
+        ]
+    );
+    let text = p[3]["text"].as_str().unwrap();
+    assert!(text.contains("not watched for 20 min"), "{}", text);
+}
+
+#[tokio::test]
+async fn faulty_node_that_gets_worse_alerts_again() {
+    let auto = |backhaul: &'static str| {
+        json(sample_with(move |v| {
+            v[1]["sysreport"]["meshtype"] = "auto".into();
+            v[1]["sysreport"]["backhaul"] = backhaul.into();
+        }))
+    };
+    let p = posts(
+        vec![
+            good(),
+            auto("eth"),
+            auto("eth"),       // unchanged: quiet
+            auto("5G WiFi"),   // off the cable
+            auto("2.4G WiFi"), // only the band changed: quiet
+            json(sample_with(|v| {
+                v.remove(1);
+            })),
+            good(),
+        ],
+        1,
+        vec![],
+    )
+    .await;
+    let texts: Vec<_> = p.iter().map(|e| e["text"].as_str().unwrap()).collect();
+    assert_eq!(
+        texts,
+        [
+            "📡 Mesh — STAGE: meshtype auto (expected wired)",
+            "📡 Mesh — STAGE: meshtype auto, backhaul 5G WiFi (expected wired, eth)",
+            "📡 Mesh — STAGE: missing",
+            "✅ Mesh — STAGE: OK (meshtype wired, backhaul eth)",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn answer_without_the_root_is_a_failed_check_not_missing_nodes() {
+    let rootless = || {
+        json(sample_with(|v| {
+            v.remove(0);
+        }))
+    };
+    let p = posts(vec![good(), json("[]".into()), good()], 2, vec![]).await;
+    assert!(p.is_empty(), "{:?}", p);
+    let p = posts(vec![good(), json("[]".into()), rootless()], 2, vec![]).await;
+    assert_eq!(events(&p), ["mesh_unreachable"]);
+    assert!(
+        p[0]["error"].as_str().unwrap().contains("FOH1"),
+        "{:?}",
+        p[0]
+    );
+}
+
+#[tokio::test]
+async fn session_answering_something_else_is_healed_by_a_fresh_login() {
+    // Not a 403 or login page, so it is not recognised as an expired session.
+    let p = posts(vec![good(), json("{}".into()), good()], 2, vec![]).await;
+    assert!(p.is_empty(), "{:?}", p);
+}
+
+#[tokio::test]
+async fn mesh_fault_that_ended_before_it_could_be_delivered_is_told_as_recovered() {
+    let bad = || json(sample_with(|v| stage_on_wlan(v)));
+    let p = posts(
+        vec![good(), bad(), bad(), good(), good(), good()],
+        1,
+        vec![503, 503, 503],
+    )
+    .await;
+    assert_eq!(
+        events(&p),
+        [
+            "mesh_fault",     // 503
+            "mesh_fault",     // 503
+            "mesh_recovered", // 503
+            "mesh_recovered"
+        ]
+    );
 }

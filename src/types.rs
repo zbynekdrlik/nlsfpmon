@@ -19,6 +19,23 @@ pub struct PortStats {
     pub macs: Vec<String>,
 }
 
+/// One successful poll of a switch.
+#[derive(Debug, Clone, Default)]
+pub struct Polled {
+    pub ports: Vec<PortStats>,
+    /// The link rates could not be read: every `rate` is unknown this time.
+    pub rate_error: Option<String>,
+}
+
+impl From<Vec<PortStats>> for Polled {
+    fn from(ports: Vec<PortStats>) -> Self {
+        Self {
+            ports,
+            rate_error: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Event {
     pub event: &'static str,
@@ -89,7 +106,7 @@ pub trait PortStatsSource: Send + Sync {
         username: &str,
         password: &str,
         sfp_prefix: &str,
-    ) -> anyhow::Result<Vec<PortStats>>;
+    ) -> anyhow::Result<Polled>;
 
     /// STP role of every enabled bridge port on the switch.
     async fn bridge_port_roles(

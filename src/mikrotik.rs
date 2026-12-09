@@ -1,4 +1,4 @@
-use crate::types::{BridgePortRole, PortStats, PortStatsSource};
+use crate::types::{BridgePortRole, Polled, PortStats, PortStatsSource};
 use anyhow::{anyhow, Context, Result};
 use mikrotik_rs::{CommandBuilder, Event, MikrotikDevice};
 use std::collections::{HashMap, HashSet};
@@ -253,7 +253,7 @@ fn ethernet_print_command() -> mikrotik_rs::Command {
 fn bridge_port_print_command() -> mikrotik_rs::Command {
     CommandBuilder::new()
         .command("/interface/bridge/port/print")
-        .attribute(".proplist", Some(".id,interface,disabled"))
+        .attribute(".proplist", Some(".id,interface,disabled,inactive"))
         .build()
 }
 
@@ -294,6 +294,26 @@ fn roles_from_monitor(ports: &[(String, String)], rows: &[Attrs]) -> Vec<BridgeP
             Some(BridgePortRole { interface, role })
         })
         .collect()
+}
+
+/// No role although the bridge has active ports: the answer is useless, not "nothing blocked".
+/// Inactive ports (link down) have no role, so a bridge with only those is fine.
+fn check_roles(print: &[Attrs], monitor: &[Attrs]) -> Result<()> {
+    let active = print
+        .iter()
+        .any(|r| attr(r, "disabled") != Some("true") && attr(r, "inactive") != Some("true"));
+    // A link may go down between the two commands.
+    let all_went_down = !monitor.is_empty()
+        && monitor
+            .iter()
+            .all(|r| attr(r, "status") == Some("inactive"));
+    let any_role = monitor
+        .iter()
+        .any(|r| attr(r, "role").is_some_and(|v| !v.is_empty()));
+    if active && !any_role && !all_went_down {
+        return Err(anyhow!("no STP role reported for any active bridge port"));
+    }
+    Ok(())
 }
 
 async fn fetch_rates(
@@ -352,7 +372,7 @@ impl PortStatsSource for MikrotikSource {
         username: &str,
         password: &str,
         sfp_prefix: &str,
-    ) -> Result<Vec<PortStats>> {
+    ) -> Result<Polled> {
         let addr = format!("{}:{}", host, port);
 
         let device = connect_device(&addr, username, password)
@@ -380,8 +400,9 @@ impl PortStatsSource for MikrotikSource {
             .filter(|p| p.running)
             .map(|p| p.name.clone())
             .collect();
+        let mut rate_error = None;
         if !running.is_empty() {
-            // A failed rate fetch must not hide FCS/link data: log and continue with unknown rates.
+            // A failed rate fetch must not hide FCS/link data: continue with unknown rates.
             match fetch_rates(&device, switch_name, &running).await {
                 Ok(rates) => {
                     let missing = self.newly_missing(switch_name, &running, &rates);
@@ -396,9 +417,7 @@ impl PortStatsSource for MikrotikSource {
                     }
                     apply_rates(switch_name, &mut out, rates)
                 }
-                Err(e) => {
-                    tracing::warn!(switch = switch_name, error = ?e, "link rate fetch failed; speed check skipped this cycle")
-                }
+                Err(e) => rate_error = Some(format!("{:#}", e)),
             }
         }
         if !running.is_empty() {
@@ -437,7 +456,10 @@ impl PortStatsSource for MikrotikSource {
                 }
             }
         }
-        Ok(out)
+        Ok(Polled {
+            ports: out,
+            rate_error,
+        })
     }
 
     async fn bridge_port_roles(
@@ -456,9 +478,8 @@ impl PortStatsSource for MikrotikSource {
             .send_command(bridge_port_print_command())
             .await
             .with_context(|| format!("send /interface/bridge/port/print to {}", switch_name))?;
-        let ports = bridge_ports_from_print(
-            &collect_rows(&mut rx, switch_name, "bridge port print").await?,
-        );
+        let print = collect_rows(&mut rx, switch_name, "bridge port print").await?;
+        let ports = bridge_ports_from_print(&print);
         if ports.is_empty() {
             tracing::debug!(switch = switch_name, "no enabled bridge ports");
             return Ok(vec![]);
@@ -469,6 +490,7 @@ impl PortStatsSource for MikrotikSource {
             .await
             .with_context(|| format!("send /interface/bridge/port/monitor to {}", switch_name))?;
         let rows = collect_rows(&mut rx, switch_name, "bridge port monitor").await?;
+        check_roles(&print, &rows)?;
         let roles = roles_from_monitor(&ports, &rows);
         tracing::debug!(switch = switch_name, ports = ports.len(), roles = ?roles, "bridge port roles fetched");
         Ok(roles)
@@ -796,6 +818,24 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn active_bridge_ports_without_any_role_are_an_error() {
+        let active = row(&[("interface", "ether1"), ("inactive", "false")]);
+        let inactive = row(&[("interface", "ether2"), ("inactive", "true")]);
+        let disabled = row(&[("interface", "ether3"), ("disabled", "true")]);
+        let role = row(&[("interface", "ether1"), ("role", "root-port")]);
+        let no_role = row(&[("interface", "ether1")]);
+        let down = row(&[("interface", "ether1"), ("status", "inactive")]);
+        let both = [active.clone(), inactive.clone()];
+        assert!(check_roles(&both, &[]).is_err());
+        assert!(check_roles(&both, &[no_role]).is_err());
+        assert!(check_roles(&both, &[role, down.clone()]).is_ok());
+        // Nothing active: nothing to read.
+        assert!(check_roles(&[inactive, disabled], &[]).is_ok());
+        // The link went down between the two commands.
+        assert!(check_roles(&[active], &[down]).is_ok());
     }
 
     #[test]

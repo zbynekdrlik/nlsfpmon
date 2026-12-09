@@ -110,13 +110,40 @@ impl NodeResult {
         }
     }
 
-    /// The expected value of the failing aspect, for alert texts (`wired`, `eth`, `connected`).
-    pub fn expected(&self) -> &'static str {
-        match &self.status {
-            NodeStatus::Fault(o) if o.starts_with("backhaul") => "eth",
-            NodeStatus::Fault(o) if o.starts_with("state") => "connected",
-            _ => "wired",
-        }
+    /// The expected values of the failing aspects, for alert texts (`wired`, `eth`,
+    /// `connected`, `wired, eth`).
+    pub fn expected(&self) -> String {
+        let NodeStatus::Fault(o) = &self.status else {
+            return "wired".into();
+        };
+        let expected: Vec<&str> = o
+            .split(", ")
+            .map(|aspect| match aspect {
+                a if a.starts_with("backhaul") => "eth",
+                a if a.starts_with("state") => "connected",
+                _ => "wired",
+            })
+            .collect();
+        expected.join(", ")
+    }
+
+    /// What makes this fault different from another one; `None` = OK. A change alerts again.
+    /// The concrete WiFi band, and the connection state next to another fault, are left out:
+    /// those flap by themselves.
+    pub fn fault_kind(&self) -> Option<String> {
+        let NodeStatus::Fault(o) = &self.status else {
+            return None;
+        };
+        let mut kinds: Vec<&str> = o
+            .split(", ")
+            .map(|aspect| match aspect {
+                a if a.starts_with("backhaul") => "backhaul",
+                a if a.starts_with("state") => "state",
+                a => a,
+            })
+            .collect();
+        kinds.retain(|k| *k != "state" || o.starts_with("state"));
+        Some(kinds.join(", "))
     }
 }
 
@@ -133,9 +160,10 @@ fn shown(v: Option<&str>) -> &str {
 
 /// The rule for one configured node:
 /// * root — OK iff `meshtype == wired`;
-/// * wired — OK iff `meshtype == wired` AND `backhaul == eth` AND (`state` absent or
-///   `connected`);
+/// * wired — OK iff `meshtype == wired` AND `backhaul == eth` AND `state == connected`;
 /// * a node not reported at all is `missing`.
+///
+/// The fault names every failing aspect (`meshtype auto, backhaul 5G WiFi`).
 pub fn evaluate_node(node: &MeshNodeConfig, reports: &[NodeReport]) -> NodeResult {
     let report = reports
         .iter()
@@ -150,14 +178,22 @@ pub fn evaluate_node(node: &MeshNodeConfig, reports: &[NodeReport]) -> NodeResul
             let meshtype = r.meshtype.as_deref();
             let backhaul = r.backhaul.as_deref();
             let state = r.state.as_deref();
+            let wired_node = node.role == MeshRole::Wired;
+            let mut faults = Vec::new();
             if !eq(meshtype, "wired") {
-                NodeStatus::Fault(format!("meshtype {}", shown(meshtype)))
-            } else if node.role == MeshRole::Wired && state.is_some() && !eq(state, "connected") {
-                NodeStatus::Fault(format!("state {}", shown(state)))
-            } else if node.role == MeshRole::Wired && !eq(backhaul, "eth") {
-                NodeStatus::Fault(format!("backhaul {}", shown(backhaul)))
-            } else {
+                faults.push(format!("meshtype {}", shown(meshtype)));
+            }
+            if wired_node && !eq(backhaul, "eth") {
+                faults.push(format!("backhaul {}", shown(backhaul)));
+            }
+            // An absent state is only worth naming when nothing else is wrong.
+            if wired_node && !eq(state, "connected") && (state.is_some() || faults.is_empty()) {
+                faults.push(format!("state {}", shown(state)));
+            }
+            if faults.is_empty() {
                 NodeStatus::Ok
+            } else {
+                NodeStatus::Fault(faults.join(", "))
             }
         }
     };
@@ -175,31 +211,32 @@ pub fn evaluate(nodes: &[MeshNodeConfig], reports: &[NodeReport]) -> Vec<NodeRes
     nodes.iter().map(|n| evaluate_node(n, reports)).collect()
 }
 
+/// `Err` when the answer does not list the mesh root (or anything at all): the root always
+/// lists itself, so the answer is incomplete (antenna just booting) and says nothing about
+/// the other nodes.
+pub fn check_complete(nodes: &[MeshNodeConfig], reports: &[NodeReport]) -> Result<(), String> {
+    let absent = nodes
+        .iter()
+        .filter(|n| n.role == MeshRole::Root)
+        .find(|n| !reports.iter().any(|r| r.mac.eq_ignore_ascii_case(&n.mac)));
+    match absent {
+        Some(n) => Err(format!(
+            "incomplete mesh answer: root {} ({}) not listed among {} nodes",
+            n.name,
+            n.mac,
+            reports.len()
+        )),
+        None if reports.is_empty() => Err("incomplete mesh answer: no nodes listed".into()),
+        None => Ok(()),
+    }
+}
+
 /// Outcome of one mesh check (for the startup summary and tests).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MeshCheck {
     /// Login or fetch failed, or the answer was not understood.
     Unreachable(String),
     Checked(Vec<NodeResult>),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Transition {
-    None,
-    /// Went bad (node fault / mesh unreachable).
-    Fault,
-    /// Back to good.
-    Recovered,
-}
-
-/// Transition for a two-state value. `prev_bad == None` = first observation: a baseline
-/// (the startup summary reports it), no alert.
-pub fn transition(prev_bad: Option<bool>, bad: bool) -> Transition {
-    match (prev_bad, bad) {
-        (Some(false), true) => Transition::Fault,
-        (Some(true), false) => Transition::Recovered,
-        _ => Transition::None,
-    }
 }
 
 pub fn fault_text(r: &NodeResult) -> String {
@@ -230,8 +267,12 @@ pub fn unreachable_text(url: &str, error: &str) -> String {
     )
 }
 
-pub fn reachable_text(url: &str) -> String {
-    format!("✅ Mesh reachable again — {}", url)
+pub fn reachable_text(url: &str, down_for: std::time::Duration) -> String {
+    format!(
+        "✅ Mesh reachable again — {} (not watched for {})",
+        url,
+        crate::reachability::human_duration(down_for)
+    )
 }
 
 #[cfg(test)]
@@ -372,6 +413,58 @@ mod tests {
     }
 
     #[test]
+    fn satellite_without_state_is_a_fault_but_root_is_not() {
+        let mac = "AA:AA:AA:AA:AA:03";
+        let reports = [report(mac, None, Some("wired"), Some("eth"))];
+        let r = evaluate_node(&node("FOH2", mac, MeshRole::Wired), &reports);
+        assert_eq!(r.status, NodeStatus::Fault("state none".into()));
+        assert_eq!(
+            fault_text(&r),
+            "📡 Mesh — FOH2: state none (expected connected)"
+        );
+        assert!(evaluate_node(&node("FOH1", mac, MeshRole::Root), &reports).is_ok());
+    }
+
+    #[test]
+    fn every_failing_aspect_is_named() {
+        let mac = "AA:AA:AA:AA:AA:03";
+        let r = evaluate_node(
+            &node("FOH2", mac, MeshRole::Wired),
+            &[report(
+                mac,
+                Some("connected"),
+                Some("auto"),
+                Some("5G WiFi"),
+            )],
+        );
+        assert_eq!(
+            fault_text(&r),
+            "📡 Mesh — FOH2: meshtype auto, backhaul 5G WiFi (expected wired, eth)"
+        );
+    }
+
+    #[test]
+    fn connection_state_is_no_new_fault_when_something_else_is_wrong() {
+        let mac = "AA:AA:AA:AA:AA:03";
+        let kind = |state, meshtype, backhaul| {
+            evaluate_node(
+                &node("FOH2", mac, MeshRole::Wired),
+                &[report(mac, Some(state), Some(meshtype), Some(backhaul))],
+            )
+            .fault_kind()
+        };
+        assert_eq!(
+            kind("connected", "auto", "5G WiFi"),
+            kind("disconnected", "auto", "5G WiFi")
+        );
+        assert_eq!(
+            kind("disconnected", "wired", "eth").as_deref(),
+            Some("state")
+        );
+        assert_eq!(kind("connected", "wired", "eth"), None);
+    }
+
+    #[test]
     fn missing_node_is_a_fault() {
         let n = node("FOH2", "AA:AA:AA:AA:AA:03", MeshRole::Wired);
         let r = evaluate_node(
@@ -386,16 +479,6 @@ mod tests {
         assert_eq!(r.status, NodeStatus::Fault("missing".into()));
         assert_eq!(fault_text(&r), "📡 Mesh — FOH2: missing");
         assert_eq!(r.meshtype, None);
-    }
-
-    #[test]
-    fn transitions_baseline_fault_recovery() {
-        assert_eq!(transition(None, true), Transition::None);
-        assert_eq!(transition(None, false), Transition::None);
-        assert_eq!(transition(Some(false), true), Transition::Fault);
-        assert_eq!(transition(Some(true), true), Transition::None);
-        assert_eq!(transition(Some(true), false), Transition::Recovered);
-        assert_eq!(transition(Some(false), false), Transition::None);
     }
 
     #[test]

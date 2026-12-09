@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use nlsfpmon::config::{Config, SwitchConfig};
 use nlsfpmon::monitor::{run_cycle, State};
-use nlsfpmon::types::{BridgePortRole, Clock, PortStats, PortStatsSource};
+use nlsfpmon::types::{BridgePortRole, Clock, Polled, PortStats, PortStatsSource};
 use nlsfpmon::webhook::WebhookClient;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -43,12 +43,12 @@ impl PortStatsSource for MockSource {
         _username: &str,
         _password: &str,
         _sfp_prefix: &str,
-    ) -> anyhow::Result<Vec<PortStats>> {
+    ) -> anyhow::Result<Polled> {
         let mut g = self.cycles.lock().unwrap();
         if g.is_empty() {
-            return Ok(vec![]);
+            return Ok(vec![].into());
         }
-        Ok(g.remove(0))
+        Ok(g.remove(0).into())
     }
 
     async fn bridge_port_roles(
@@ -629,9 +629,9 @@ impl PortStatsSource for ScriptedSource {
         _username: &str,
         _password: &str,
         _sfp_prefix: &str,
-    ) -> anyhow::Result<Vec<PortStats>> {
+    ) -> anyhow::Result<Polled> {
         match self.polls.lock().unwrap().remove(0) {
-            Some(p) => Ok(p),
+            Some(p) => Ok(p.into()),
             None => Err(anyhow::anyhow!("connect timeout")),
         }
     }
@@ -1158,7 +1158,7 @@ async fn mac_grace_resets_after_link_down() {
     server.verify().await;
 }
 
-/// Source with no ethernet ports, scripted bridge port roles per cycle (None = fetch error).
+/// Source with one idle ethernet port, scripted bridge port roles per cycle (None = fetch error).
 struct StpSource {
     roles: Mutex<Vec<Option<Vec<BridgePortRole>>>>,
 }
@@ -1183,8 +1183,8 @@ impl PortStatsSource for StpSource {
         _username: &str,
         _password: &str,
         _sfp_prefix: &str,
-    ) -> anyhow::Result<Vec<PortStats>> {
-        Ok(vec![])
+    ) -> anyhow::Result<Polled> {
+        Ok(vec![eth("ether99", false, None)].into())
     }
 
     async fn bridge_port_roles(
