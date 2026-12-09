@@ -1,5 +1,5 @@
-//! Alerts about the watching itself: a switch that cannot be polled, STP roles that cannot be
-//! read, and two configured switches that are really the same device. Fed with the
+//! Alerts about the watching itself: a switch that cannot be polled, STP roles or link speeds
+//! that cannot be read, and two configured switches that are really the same device. Fed with the
 //! observations of one poll cycle; port state is not touched, so it survives an outage.
 
 use crate::config::Config;
@@ -8,7 +8,7 @@ use crate::reachability::{human_duration, Outcome, Reachability};
 use crate::types::Event;
 use crate::webhook::WebhookClient;
 use chrono::Utc;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Default)]
@@ -18,11 +18,41 @@ struct Duplicate {
     tracker: Reachability,
 }
 
+/// Something read from a switch besides its ports; it can fail while the switch answers.
+struct Read {
+    unreachable: &'static str,
+    reachable: &'static str,
+    what: &'static str,
+    /// What goes unnoticed meanwhile.
+    blind: &'static str,
+    error: fn(&SwitchObservation) -> Option<&String>,
+}
+
+const STP: Read = Read {
+    unreachable: "stp_unreachable",
+    reachable: "stp_reachable",
+    what: "STP roles",
+    blind: "blocked ports",
+    error: |o| o.bridge_error.as_ref(),
+};
+
+const RATE: Read = Read {
+    unreachable: "rate_unreachable",
+    reachable: "rate_reachable",
+    what: "Link speeds",
+    blind: "slow links",
+    error: |o| o.rate_error.as_ref(),
+};
+
 /// Keyed by config switch name, except `duplicates` (by RouterOS identity).
 #[derive(Debug, Default)]
 pub struct SwitchHealth {
     poll: HashMap<String, Reachability>,
-    stp: HashMap<String, Reachability>,
+    /// By (`Read::unreachable`, config name).
+    reads: HashMap<(&'static str, String), Reachability>,
+    /// Unreachable at startup, so the summary could not list their SFP ports that are down;
+    /// `switch_reachable` does.
+    unlisted: HashSet<String>,
     duplicates: BTreeMap<String, Duplicate>,
     /// Last known RouterOS identity, so an alert names the switch like its other alerts do.
     identities: HashMap<String, String>,
@@ -77,14 +107,18 @@ impl SwitchHealth {
         self.report_poll(cfg, observations, startup, webhook, now)
             .await
             + self
-                .report_stp(cfg, observations, startup, webhook, now)
+                .report_read(&STP, cfg, observations, startup, webhook, now)
+                .await
+            + self
+                .report_read(&RATE, cfg, observations, startup, webhook, now)
                 .await
             + self
                 .report_duplicates(cfg, observations, startup, webhook, now)
                 .await
     }
 
-    fn name(&self, config_name: &str) -> String {
+    /// Last known RouterOS identity, else the config name.
+    pub fn name(&self, config_name: &str) -> String {
         self.identities
             .get(config_name)
             .cloned()
@@ -102,6 +136,9 @@ impl SwitchHealth {
         let mut due: Vec<&SwitchObservation> = Vec::new();
         let mut recovered: Vec<(&SwitchObservation, Duration)> = Vec::new();
         for o in observations {
+            if startup && !o.reachable {
+                self.unlisted.insert(o.config_name.clone());
+            }
             let tracker = self.poll.entry(o.config_name.clone()).or_default();
             match tracker.observe(o.reachable, startup, now) {
                 Outcome::Quiet => {}
@@ -156,7 +193,7 @@ impl SwitchHealth {
                 .map(|(o, _)| self.name(&o.config_name))
                 .collect();
             let names = names.join(", ");
-            let text = format!(
+            let mut text = format!(
                 "✅ {} reachable again — {} (not watched for {}{})",
                 if recovered.len() > 1 {
                     "Switches"
@@ -167,11 +204,29 @@ impl SwitchHealth {
                 if recovered.len() > 1 { "up to " } else { "" },
                 human_duration(longest)
             );
+            for (o, _) in &recovered {
+                let down: Vec<&str> = o
+                    .ports
+                    .iter()
+                    .filter(|p| p.sfp && !p.running)
+                    .map(|p| p.name.as_str())
+                    .collect();
+                if self.unlisted.contains(&o.config_name) && !down.is_empty() {
+                    text.push_str(&format!(
+                        ". SFP ports down on {}: {}",
+                        self.name(&o.config_name),
+                        down.join(", ")
+                    ));
+                }
+            }
             let e = event("switch_reachable", names, None, text);
             if webhook.post(&e).await.is_ok() {
                 fires += 1;
                 for (o, _) in &recovered {
-                    self.poll.remove(&o.config_name);
+                    self.unlisted.remove(&o.config_name);
+                    if let Some(t) = self.poll.get_mut(&o.config_name) {
+                        t.recovery_delivered();
+                    }
                 }
             }
         }
@@ -200,8 +255,9 @@ impl SwitchHealth {
         event("switch_unreachable", names, Some(errors.join("; ")), text)
     }
 
-    async fn report_stp(
+    async fn report_read(
         &mut self,
+        read: &Read,
         cfg: &Config,
         observations: &[SwitchObservation],
         startup: bool,
@@ -211,31 +267,37 @@ impl SwitchHealth {
         let mut fires = 0;
         for o in observations {
             let name = self.name(&o.config_name);
-            let tracker = self.stp.entry(o.config_name.clone()).or_default();
+            let tracker = self
+                .reads
+                .entry((read.unreachable, o.config_name.clone()))
+                .or_default();
             if !o.reachable {
                 // Covered by switch_unreachable.
                 tracker.not_checked();
                 continue;
             }
-            let outcome = tracker.observe(o.bridge_error.is_none(), startup, now);
-            if let Some(error) = &o.bridge_error {
+            let error = (read.error)(o);
+            let outcome = tracker.observe(error.is_none(), startup, now);
+            if let Some(error) = error {
                 if tracker.just_failed() {
-                    tracing::warn!(switch = %name, error = %error, "bridge port role fetch failed; STP check skipped until it recovers");
+                    tracing::warn!(switch = %name, error = %error, "{} unreadable; check skipped until they are back", read.what);
                 } else {
-                    tracing::debug!(switch = %name, error = %error, "bridge port role fetch still failing");
+                    tracing::debug!(switch = %name, error = %error, "{} still unreadable", read.what);
                 }
             }
             match outcome {
                 Outcome::Quiet => {}
                 Outcome::Alert => {
-                    let error = o.bridge_error.clone().unwrap_or_default();
+                    let error = error.cloned().unwrap_or_default();
                     let text = format!(
-                        "⚠️ STP roles unreadable — blocked ports on {} ({}) are NOT being watched: {}",
+                        "⚠️ {} unreadable — {} on {} ({}) are NOT being watched: {}",
+                        read.what,
+                        read.blind,
                         name,
                         host(cfg, &o.config_name),
                         error
                     );
-                    let e = event("stp_unreachable", name, Some(error), text);
+                    let e = event(read.unreachable, name, Some(error), text);
                     if webhook.post(&e).await.is_ok() {
                         fires += 1;
                         tracker.alert_delivered(now);
@@ -243,15 +305,13 @@ impl SwitchHealth {
                 }
                 Outcome::Recovered { down_for } => {
                     let text = format!(
-                        "✅ STP roles readable again — {} (not watched for {})",
+                        "✅ {} readable again — {} (not watched for {})",
+                        read.what,
                         name,
                         human_duration(down_for)
                     );
-                    if webhook
-                        .post(&event("stp_reachable", name, None, text))
-                        .await
-                        .is_ok()
-                    {
+                    let e = event(read.reachable, name, None, text);
+                    if webhook.post(&e).await.is_ok() {
                         fires += 1;
                         tracker.recovery_delivered();
                     }
@@ -273,6 +333,11 @@ impl SwitchHealth {
         now: Instant,
     ) -> usize {
         let current = duplicate_identities(observations);
+        let known = |name: &String| {
+            observations
+                .iter()
+                .any(|o| &o.config_name == name && o.identity.is_some())
+        };
         for (identity, members) in &current {
             let d = self.duplicates.entry(identity.clone()).or_default();
             if members.iter().any(|m| !d.members.contains(m)) {
@@ -281,15 +346,12 @@ impl SwitchHealth {
                     members: members.clone(),
                     tracker: Reachability::default(),
                 };
+            } else {
+                // A switch that now answers as itself is out; an unknown identity stays.
+                d.members.retain(|m| members.contains(m) || !known(m));
             }
         }
-        let known = |name: &String| {
-            observations
-                .iter()
-                .any(|o| &o.config_name == name && o.identity.is_some())
-        };
         let mut fires = 0;
-        let mut resolved = Vec::new();
         for (identity, d) in &mut self.duplicates {
             let duplicate = current.contains_key(identity);
             if !duplicate && !d.members.iter().all(known) {
@@ -302,7 +364,6 @@ impl SwitchHealth {
                 .map(|m| format!("{} ({})", m, host(cfg, m)))
                 .collect();
             match d.tracker.observe(!duplicate, startup, now) {
-                Outcome::Quiet if !duplicate => resolved.push(identity.clone()),
                 Outcome::Quiet => {}
                 Outcome::Alert => {
                     let error = duplicate_error(&labels, identity);
@@ -326,13 +387,10 @@ impl SwitchHealth {
                     let e = event("switch_duplicate_resolved", switches, None, text);
                     if webhook.post(&e).await.is_ok() {
                         fires += 1;
-                        resolved.push(identity.clone());
+                        d.tracker.recovery_delivered();
                     }
                 }
             }
-        }
-        for identity in resolved {
-            self.duplicates.remove(&identity);
         }
         fires
     }

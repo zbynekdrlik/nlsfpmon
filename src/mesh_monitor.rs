@@ -13,7 +13,7 @@ use crate::reachability::{safe_error, Outcome, Reachability};
 use crate::types::{Clock, Event};
 use crate::webhook::WebhookClient;
 use chrono::Utc;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Overall limit on one antenna fetch (login + clients), so a hanging antenna cannot
 /// stall the MikroTik poll loop the mesh check rides on.
@@ -23,6 +23,8 @@ pub const MESH_CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs
 pub struct MeshState {
     /// Node name → last reported fault (`NodeResult::fault_kind`), `None` = OK.
     node_fault: HashMap<String, Option<String>>,
+    /// Nodes with a fault that could not be delivered: if it ends, the recovery is still told.
+    undelivered: HashSet<String>,
     reachability: Reachability,
     /// Completed checks. Only check 0 (covered by the startup summary) baselines silently.
     checks_completed: u64,
@@ -140,7 +142,8 @@ async fn process_node(
         // Not in the summary (antenna unreachable then): counts as "was fine".
         None => None,
     };
-    if prev == fault {
+    let missed = fault.is_none() && state.undelivered.contains(&r.name);
+    if prev == fault && !missed {
         state.node_fault.insert(r.name.clone(), fault);
         return 0;
     }
@@ -163,8 +166,12 @@ async fn process_node(
         tracing::info!(node = %r.name, event = name, prev = ?prev, status = ?r.status, meshtype = ?r.meshtype, backhaul = ?r.backhaul, state = ?r.state, "mesh node state change");
     }
     if webhook.post(&event).await.is_err() {
+        if fault.is_some() {
+            state.undelivered.insert(r.name.clone());
+        }
         return 0; // state uncommitted: retried next check
     }
+    state.undelivered.remove(&r.name);
     state.node_fault.insert(r.name.clone(), fault);
     1
 }

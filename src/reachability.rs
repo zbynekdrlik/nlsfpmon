@@ -3,7 +3,8 @@
 //!
 //! * alert on the 2nd failure in a row (one blip is not an outage);
 //! * repeat about every hour, by elapsed time, while it lasts;
-//! * one recovery message, saying how long nobody was watching;
+//! * one recovery message after 2 good checks in a row, saying how long nobody was watching;
+//! * a new outage soon after the last alert waits (flapping), but a lasting one is told;
 //! * a failure in the first check after start is covered by the startup summary, then repeated.
 //!
 //! Pure state: the caller posts and confirms the delivery, so a failed post is retried.
@@ -20,20 +21,26 @@ pub enum Outcome {
     Recovered { down_for: Duration },
 }
 
-/// Failures in a row before the alert: one blip is not an outage.
-const ALERT_AFTER_FAILS: u32 = 2;
+/// Checks in a row that start (failed) or end (good) an outage: one blip is neither.
+const IN_A_ROW: u32 = 2;
 /// While nobody is watching, repeat the alert this often.
 const REMIND_AFTER: Duration = Duration::from_secs(3600);
+/// Flapping: a new outage is not told sooner than this after the previous alert.
+const MIN_ALERT_GAP: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug, Clone, Default)]
 pub struct Reachability {
     /// Failures in a row.
-    streak: u32,
+    fails: u32,
+    /// Good checks in a row since the last failure.
+    goods: u32,
     /// First failure of the current outage.
     since: Option<Instant>,
-    /// First good observation after it, while the recovery is not delivered yet.
+    /// First good check after it.
     recovered_at: Option<Instant>,
-    /// When the owner was last told (alert, reminder or startup summary); `None` = not told.
+    /// The owner knows about the current outage (alert or startup summary).
+    told: bool,
+    /// When the owner was last told about any outage.
     told_at: Option<Instant>,
     /// An alert was due, delivered or not: the recovery must be told.
     alert_due: bool,
@@ -43,26 +50,35 @@ impl Reachability {
     /// `startup` = the first check after start, which the startup summary reports.
     pub fn observe(&mut self, ok: bool, startup: bool, now: Instant) -> Outcome {
         if ok {
-            self.streak = 0;
+            self.fails = 0;
+            self.goods = self.goods.saturating_add(1);
             let Some(since) = self.since.filter(|_| self.alert_due) else {
-                *self = Self::default();
+                self.since = None;
                 return Outcome::Quiet;
             };
             let end = *self.recovered_at.get_or_insert(now);
+            if self.goods < IN_A_ROW {
+                return Outcome::Quiet;
+            }
             return Outcome::Recovered {
                 down_for: end.saturating_duration_since(since),
             };
         }
-        self.streak = self.streak.saturating_add(1);
+        self.goods = 0;
+        self.fails = self.fails.saturating_add(1);
         self.since.get_or_insert(now);
         self.recovered_at = None;
         if startup {
-            self.told_at = Some(now);
-            self.alert_due = true;
+            self.alert_delivered(now);
         }
-        let due = match self.told_at {
-            Some(t) => now.saturating_duration_since(t) >= REMIND_AFTER,
-            None => self.streak >= ALERT_AFTER_FAILS,
+        let waited = |d| {
+            self.told_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= d)
+        };
+        let due = if self.told {
+            waited(REMIND_AFTER)
+        } else {
+            self.fails >= IN_A_ROW && waited(MIN_ALERT_GAP)
         };
         if !due {
             return Outcome::Quiet;
@@ -73,29 +89,34 @@ impl Reachability {
 
     /// An outage by the rules above (not just one failed check).
     pub fn is_outage(&self) -> bool {
-        self.told_at.is_some() || self.streak >= ALERT_AFTER_FAILS
+        self.told || self.fails >= IN_A_ROW
     }
 
     /// First failure in a row (for logging once per outage).
     pub fn just_failed(&self) -> bool {
-        self.streak == 1
+        self.fails == 1
     }
 
-    /// Not checked this time: later failures are not "in a row" with earlier ones.
+    /// Not checked this time: later checks are not "in a row" with earlier ones.
     pub fn not_checked(&mut self) {
-        self.streak = 0;
+        self.fails = 0;
+        self.goods = 0;
         if !self.alert_due {
             self.since = None;
         }
     }
 
     pub fn alert_delivered(&mut self, now: Instant) {
+        self.told = true;
         self.told_at = Some(now);
         self.alert_due = true;
     }
 
     pub fn recovery_delivered(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            told_at: self.told_at,
+            ..Self::default()
+        };
     }
 }
 

@@ -128,12 +128,13 @@ impl NodeResult {
     }
 
     /// What makes this fault different from another one; `None` = OK. A change alerts again.
-    /// The concrete WiFi band or connection state is left out: those flap by themselves.
+    /// The concrete WiFi band, and the connection state next to another fault, are left out:
+    /// those flap by themselves.
     pub fn fault_kind(&self) -> Option<String> {
         let NodeStatus::Fault(o) = &self.status else {
             return None;
         };
-        let kinds: Vec<&str> = o
+        let mut kinds: Vec<&str> = o
             .split(", ")
             .map(|aspect| match aspect {
                 a if a.starts_with("backhaul") => "backhaul",
@@ -141,6 +142,7 @@ impl NodeResult {
                 a => a,
             })
             .collect();
+        kinds.retain(|k| *k != "state" || o.starts_with("state"));
         Some(kinds.join(", "))
     }
 }

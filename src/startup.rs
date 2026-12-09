@@ -117,7 +117,11 @@ pub fn build_summary_text(
         }
         let _ = writeln!(out);
     }
-    if !slow.is_empty() {
+    let rates_unknown: Vec<(&str, &str)> = switches
+        .iter()
+        .filter_map(|s| Some((s.display_name.as_str(), s.rate_error.as_deref()?)))
+        .collect();
+    if !slow.is_empty() || !rates_unknown.is_empty() {
         let _ = writeln!(out, "🐢 Slow links (below expected speed)");
         for (sw, port, name, rate, exp) in &slow {
             let dev = name
@@ -133,6 +137,9 @@ pub fn build_summary_text(
                 rate,
                 format_mbps(*exp)
             );
+        }
+        for (sw, err) in &rates_unknown {
+            let _ = writeln!(out, "   ⚠️ {}: link speeds unknown ({})", sw, err);
         }
         let _ = writeln!(out);
     }

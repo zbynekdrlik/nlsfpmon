@@ -121,15 +121,8 @@ impl WebhookClient {
         } else {
             "refused"
         };
-        let body = crate::mesh::excerpt(&read_body_lossy(resp).await);
-        Err(anyhow!("webhook {}: {} body={}", class, status, body))
-    }
-}
-
-async fn read_body_lossy(resp: reqwest::Response) -> String {
-    match resp.bytes().await {
-        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-        Err(e) => format!("<body read error: {}>", e.without_url()),
+        // Without the answer body: n8n repeats the secret webhook path in it.
+        Err(anyhow!("webhook {}: {}", class, status))
     }
 }
 

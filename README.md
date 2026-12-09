@@ -20,11 +20,16 @@ Monitors MikroTik switches (and optionally a Cudy mesh) and fires a webhook (n8n
 - `switch_unreachable` / `switch_reachable` — a switch cannot be polled (nothing on it is being
   watched) / can be again. When ALL switches fail, one combined message names them all (DNS or the
   monitor's own network); switches that recover in the same cycle share one message too. Port state
-  is kept, so what changed during the outage is reported after it. Fields: `switch` (names joined
+  is kept, so what changed during the outage is reported after it. A switch that was unreachable at
+  startup lists its SFP ports that are down in the `switch_reachable` text. A switch that reports no
+  ethernet ports counts as unreachable. Fields: `switch` (names joined
   by `, ` when combined), `error` (unreachable only), `text`, `timestamp`.
 - `stp_unreachable` / `stp_reachable` — the switch answers but its STP roles cannot be read, so
-  blocked ports on it are not being watched / are again. Not sent for a switch that is itself
+  blocked ports on it are not being watched / are again. No role for any active bridge port counts
+  as unreadable; inactive ports have none. Not sent for a switch that is itself
   unreachable. Same fields.
+- `rate_unreachable` / `rate_reachable` — the same for the link speeds (slow links are not being
+  watched). Only when the read fails, not when one port reports no rate. Same fields.
 - `switch_duplicate` / `switch_duplicate_resolved` — two configured switches answer with the same
   RouterOS identity: a DNS name probably points to the wrong switch, so another one is not being
   watched although every poll succeeds. Give every switch its own identity. Both entries stay
@@ -33,7 +38,7 @@ Monitors MikroTik switches (and optionally a Cudy mesh) and fires a webhook (n8n
   / again linked by cable. Rules: the `root` node needs `meshtype` `wired`; a `wired` node needs
   `meshtype` `wired`, `backhaul` `eth` and `state` `connected`; a node absent from the mesh list is
   `missing`. A faulty node alerts again when its fault changes (e.g. from `meshtype auto` to
-  `missing`; not for another WiFi band). Fields: `node`, `observed` (`backhaul wlan0`, `missing`,
+  `missing`; not for another WiFi band, nor for the connection state next to another fault). Fields: `node`, `observed` (`backhaul wlan0`, `missing`,
   `meshtype auto, backhaul 5G WiFi`, `state …`; `ok` on recovery), `expected`, `meshtype`, `backhaul`, `text`,
   `timestamp`.
 - `mesh_unreachable` / `mesh_reachable` — login to or reading the mesh root failed / works again.
@@ -45,15 +50,19 @@ Monitors MikroTik switches (and optionally a Cudy mesh) and fires a webhook (n8n
 
 Faults alert on TRANSITIONS only; what is already wrong at startup is listed in the summary.
 
-"Cannot watch" alerts (`switch_unreachable`, `stp_unreachable`, `switch_duplicate`,
-`mesh_unreachable`) share one set of rules: sent on the 2nd failed check in a row, repeated about
-every hour while it lasts, then one recovery message saying how long it lasted (also when the alert
-itself could not be delivered). A failure at startup is in the summary, then repeated hourly.
+"Cannot watch" alerts (`switch_unreachable`, `stp_unreachable`, `rate_unreachable`,
+`switch_duplicate`, `mesh_unreachable`) share one set of rules: sent on the 2nd failed check in a
+row, repeated about every hour while it lasts, then one recovery message after 2 good checks in a row
+saying how long it lasted (also when the alert itself could not be delivered). Against flapping, a
+new outage is told at the earliest 15 minutes after the previous alert for the same target; one that
+ends before that is not told. A failure at startup is in the summary, then repeated hourly.
 
 ### Delivery
 
 Only a 2xx answer counts as delivered. After anything else (4xx, 5xx, redirect, timeout) the alert
-or summary is sent again on the next check for as long as the condition lasts. Failed posts may cost
+or summary is sent again on the next check for as long as the condition lasts. A lost link, blocked
+port or mesh fault that ended before it could be delivered is told by its recovery event; a slow link
+that ended is only in the log. Failed posts may cost
 about 15-25 s per poll cycle; after that the rest wait for the next cycle, so a hanging webhook does
 not stop the polling. An undelivered alert is logged once (warn), then hourly.
 

@@ -31,6 +31,8 @@ pub fn evaluate(prev: Option<u64>, new: u64) -> Decision {
 #[derive(Debug, Clone, Default)]
 pub struct PortState {
     pub running: Option<bool>,
+    /// `port_disconnected` could not be delivered: if the link returns, `port_connected` is sent.
+    pub undelivered_down: bool,
     pub fcs: Option<u64>,
     pub link_up_at: Option<Instant>,
     pub healthy_reported: bool,
@@ -89,6 +91,8 @@ pub struct State {
     cycles_completed: u64,
     /// STP blocked state per (config switch name, bridge port interface).
     stp_blocked: HashMap<(String, String), bool>,
+    /// Ports whose `port_blocked` could not be delivered: if it ends, `port_unblocked` is sent.
+    stp_undelivered: std::collections::HashSet<(String, String)>,
     /// Which switches / STP roles we fail to watch. Port state above is kept meanwhile.
     health: crate::switch_health::SwitchHealth,
 }
@@ -101,6 +105,7 @@ impl State {
             warned_rates: std::collections::HashSet::new(),
             cycles_completed: 0,
             stp_blocked: HashMap::new(),
+            stp_undelivered: Default::default(),
             health: Default::default(),
         }
     }
@@ -184,6 +189,8 @@ pub async fn run_cycle(
     clock: &dyn Clock,
 ) -> CycleResult {
     webhook.begin_cycle();
+    // An undelivered summary goes out before newer alerts.
+    crate::startup::send_summary(&mut state.unsent_summary, webhook).await;
     let mut fires = 0;
     let mut observations: Vec<SwitchObservation> = Vec::with_capacity(cfg.switches.len());
     let healthy_after = Duration::from_secs(cfg.healthy_after_reconnect_secs);
@@ -194,8 +201,8 @@ pub async fn run_cycle(
         {
             Ok(id) => (id.clone(), Some(id)),
             Err(e) => {
-                tracing::warn!(switch = %sw.name, error = %safe_error(&format!("{:#}", e), &sw.password), "identity fetch failed; using config name");
-                (sw.name.clone(), None)
+                tracing::warn!(switch = %sw.name, error = %safe_error(&format!("{:#}", e), &sw.password), "identity fetch failed; using the last known name");
+                (state.health.name(&sw.name), None)
             }
         };
         let Polled {
@@ -211,8 +218,11 @@ pub async fn run_cycle(
                 &cfg.sfp_name_prefix,
             )
             .await
-        {
-            Ok(s) => s,
+            .and_then(|p| {
+                anyhow::ensure!(!p.ports.is_empty(), "the switch reported no ethernet ports");
+                Ok(p)
+            }) {
+            Ok(p) => p,
             Err(e) => {
                 let error = safe_error(&format!("{:#}", e), &sw.password);
                 tracing::warn!(switch = %identity, error = %error, "poll failed, skipping switch this cycle");
@@ -250,7 +260,7 @@ pub async fn run_cycle(
             ports: stats.clone(),
             bridge_ports,
             bridge_error,
-            rate_error,
+            rate_error: rate_error.map(|e| safe_error(&e, &sw.password)),
         });
         for ps in stats {
             // Order matters: process_sfp_port writes back a copy of the whole PortState it
@@ -299,7 +309,13 @@ async fn process_stp(
         None if state.cycles_completed > 0 => Some(false),
         other => other,
     };
-    let decision = crate::stp::decide(prev, bp.role.as_deref());
+    let mut decision = crate::stp::decide(prev, bp.role.as_deref());
+    if state.stp_undelivered.contains(&k) {
+        let ended = crate::stp::decide(Some(true), bp.role.as_deref());
+        if ended.event == crate::stp::StpEvent::Unblocked {
+            decision = ended;
+        }
+    }
     let role = bp.role.clone().unwrap_or_default();
     let event = match decision.event {
         crate::stp::StpEvent::None => None,
@@ -337,8 +353,12 @@ async fn process_stp(
     let mut fired = 0;
     if let Some(event) = event {
         if webhook.post(&event).await.is_err() {
+            if decision.event == crate::stp::StpEvent::Blocked {
+                state.stp_undelivered.insert(k);
+            }
             return 0; // state uncommitted: retried next cycle
         }
+        state.stp_undelivered.remove(&k);
         fired = 1;
     }
     match decision.next_blocked {
@@ -537,7 +557,10 @@ async fn process_sfp_port(
 ) -> usize {
     let identity = identity.to_string();
     let mut fires = 0;
-    let prev = state.get(key, &ps.name);
+    let mut prev = state.get(key, &ps.name);
+    if prev.undelivered_down && ps.running {
+        prev.running = Some(false);
+    }
     let now = clock.now();
     let evt = pick_event(&prev, ps.running, ps.fcs_error, healthy_after, now);
 
@@ -608,12 +631,18 @@ async fn process_sfp_port(
 
     if let Some(e) = &webhook_event {
         if webhook.post(e).await.is_err() {
-            return 0; // state uncommitted: retried next cycle
+            // State uncommitted: retried next cycle.
+            if evt == CycleEvent::PortDisconnected {
+                prev.undelivered_down = true;
+                state.set(key, &ps.name, prev);
+            }
+            return 0;
         }
         fires += 1;
     }
 
     let mut next = prev;
+    next.undelivered_down = false;
     next.running = Some(ps.running);
     match evt {
         CycleEvent::PortConnected => {
@@ -811,6 +840,7 @@ mod tests {
             fcs: Some(0),
             link_up_at: Some(start),
             healthy_reported: false,
+            undelivered_down: false,
             speed_low: None,
             device_expectation: None,
             speed_grace_used: 0,
@@ -833,6 +863,7 @@ mod tests {
             fcs: Some(0),
             link_up_at: Some(start),
             healthy_reported: false,
+            undelivered_down: false,
             speed_low: None,
             device_expectation: None,
             speed_grace_used: 0,
@@ -855,6 +886,7 @@ mod tests {
             fcs: Some(0),
             link_up_at: Some(start),
             healthy_reported: true,
+            undelivered_down: false,
             speed_low: None,
             device_expectation: None,
             speed_grace_used: 0,
@@ -877,6 +909,7 @@ mod tests {
             fcs: Some(0),
             link_up_at: None,
             healthy_reported: false,
+            undelivered_down: false,
             speed_low: None,
             device_expectation: None,
             speed_grace_used: 0,
@@ -894,6 +927,7 @@ mod tests {
             fcs: Some(0),
             link_up_at: Some(start),
             healthy_reported: false,
+            undelivered_down: false,
             speed_low: None,
             device_expectation: None,
             speed_grace_used: 0,
