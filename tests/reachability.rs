@@ -743,3 +743,17 @@ async fn old_startup_summary_arrives_before_newer_alerts() {
     assert_eq!(got, ["nlsfpmon_started", "port_blocked", "port_blocked"]);
     assert!(r.state.unsent_summary.is_none());
 }
+
+#[tokio::test]
+async fn switch_flapping_in_and_out_of_a_duplicate_group_does_not_flood() {
+    let mut r = Rig::new(&["a", "b", "c"]).await;
+    r.cycle().await;
+    r.set("b", |d| d.identity = Some("a_id".into()));
+    let mut told = 0;
+    for n in 0..180 {
+        let id = if n % 2 == 0 { "a_id" } else { "c_id" };
+        r.set("c", |d| d.identity = Some(id.into()));
+        told += r.names().await.len();
+    }
+    assert!((1..=12).contains(&told), "{} messages in 3 hours", told);
+}
