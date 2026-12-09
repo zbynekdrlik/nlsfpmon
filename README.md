@@ -25,7 +25,7 @@ Monitors MikroTik switches (and optionally a Cudy mesh) and fires a webhook (n8n
   `meshtype auto`, `state …`; `ok` on recovery), `expected`, `meshtype`, `backhaul`, `text`,
   `timestamp`.
 - `mesh_unreachable` / `mesh_reachable` — login to or reading the mesh root failed / works again
-  (one alert per transition, not per check). Fields: `error` (unreachable only), `text`,
+  (alert on the 2nd failed check in a row, repeated every hour while it lasts). Fields: `error` (unreachable only), `text`,
   `timestamp`.
 - `nlsfpmon_started` — one summary after the first poll cycle (includes blocked STP ports and the
   mesh state: one OK line, or the faulty nodes / unreachable antenna)

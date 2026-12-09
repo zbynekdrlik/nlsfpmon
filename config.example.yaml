@@ -23,7 +23,7 @@ expected_speeds:
 # role: root  -> OK when meshtype is "wired"
 # role: wired -> OK when meshtype is "wired", backhaul is "eth" and state is "connected"
 mesh:
-  url: http://10.77.9.198
+  url: http://cudy-foh1.lan   # DNS name or IP; a name survives an IP change
   username: admin
   password: REPLACE_ME
   poll_interval_secs: 300
