@@ -237,25 +237,6 @@ pub enum MeshCheck {
     Checked(Vec<NodeResult>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Transition {
-    None,
-    /// Went bad (node fault / mesh unreachable).
-    Fault,
-    /// Back to good.
-    Recovered,
-}
-
-/// Transition for a two-state value. `prev_bad == None` = first observation: a baseline
-/// (the startup summary reports it), no alert.
-pub fn transition(prev_bad: Option<bool>, bad: bool) -> Transition {
-    match (prev_bad, bad) {
-        (Some(false), true) => Transition::Fault,
-        (Some(true), false) => Transition::Recovered,
-        _ => Transition::None,
-    }
-}
-
 pub fn fault_text(r: &NodeResult) -> String {
     match &r.status {
         NodeStatus::Fault(o) if o == "missing" => format!("📡 Mesh — {}: missing", r.name),
@@ -475,16 +456,6 @@ mod tests {
         assert_eq!(r.status, NodeStatus::Fault("missing".into()));
         assert_eq!(fault_text(&r), "📡 Mesh — FOH2: missing");
         assert_eq!(r.meshtype, None);
-    }
-
-    #[test]
-    fn transitions_baseline_fault_recovery() {
-        assert_eq!(transition(None, true), Transition::None);
-        assert_eq!(transition(None, false), Transition::None);
-        assert_eq!(transition(Some(false), true), Transition::Fault);
-        assert_eq!(transition(Some(true), true), Transition::None);
-        assert_eq!(transition(Some(true), false), Transition::Recovered);
-        assert_eq!(transition(Some(false), false), Transition::None);
     }
 
     #[test]
