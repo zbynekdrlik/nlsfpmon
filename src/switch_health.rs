@@ -341,11 +341,10 @@ impl SwitchHealth {
         for (identity, members) in &current {
             let d = self.duplicates.entry(identity.clone()).or_default();
             if members.iter().any(|m| !d.members.contains(m)) {
-                // New pair, or one more switch joined: that is news.
-                *d = Duplicate {
-                    members: members.clone(),
-                    tracker: Reachability::default(),
-                };
+                // New pair, or one more switch joined: that is news, but the minimum gap since
+                // the last alert still applies (a switch may flap in and out).
+                d.members = members.clone();
+                d.tracker.recovery_delivered();
             } else {
                 // A switch that now answers as itself is out; an unknown identity stays.
                 d.members.retain(|m| members.contains(m) || !known(m));
