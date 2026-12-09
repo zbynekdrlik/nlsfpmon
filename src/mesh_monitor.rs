@@ -18,6 +18,8 @@ use std::collections::HashMap;
 pub const MESH_CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(40);
 /// Consecutive failed fetches before `mesh_unreachable` fires.
 const UNREACHABLE_AFTER_FAILS: u32 = 2;
+/// While the antenna stays unreachable nobody watches the mesh: repeat the alert this often.
+const UNREACHABLE_REMIND_SECS: u64 = 3600;
 
 #[derive(Debug, Default)]
 pub struct MeshState {
@@ -27,6 +29,8 @@ pub struct MeshState {
     unreachable: Option<bool>,
     /// Consecutive failed fetches; a single blip does not count as unreachable.
     fail_streak: u32,
+    /// `fail_streak` when unreachable was last reported (alert, reminder or startup summary).
+    reported_at_streak: u32,
     /// Completed checks. Only check 0 (covered by the startup summary) baselines silently.
     checks_completed: u64,
 }
@@ -107,8 +111,12 @@ pub async fn run_mesh_check_within(
             }
             let prev = state.prev(state.unreachable);
             let mut commit = true;
-            if transition(prev, true) == Transition::Fault {
-                tracing::warn!(url = %client.url(), error = %err, "mesh unreachable");
+            let remind_checks = UNREACHABLE_REMIND_SECS.div_ceil(cfg.poll_interval_secs.max(1));
+            let remind = prev == Some(true)
+                && u64::from(state.fail_streak - state.reported_at_streak) >= remind_checks;
+            let report = remind || transition(prev, true) == Transition::Fault;
+            if report {
+                tracing::warn!(url = %client.url(), error = %err, reminder = remind, "mesh unreachable");
                 let event = Event {
                     event: "mesh_unreachable",
                     error: Some(err.clone()),
@@ -122,12 +130,16 @@ pub async fn run_mesh_check_within(
                 }
             }
             if commit {
+                if report || prev.is_none() {
+                    state.reported_at_streak = state.fail_streak;
+                }
                 state.unreachable = Some(true);
             }
             MeshCheck::Unreachable(err)
         }
         Ok(reports) => {
             state.fail_streak = 0;
+            state.reported_at_streak = 0;
             let results = evaluate(&cfg.nodes, &reports);
             let faults = results.iter().filter(|r| !r.is_ok()).count();
             tracing::info!(

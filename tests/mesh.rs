@@ -488,3 +488,84 @@ async fn slow_antenna_is_bounded_by_the_check_limit() {
     };
     assert!(err.contains("no answer within"), "{}", err);
 }
+
+#[tokio::test]
+async fn url_by_dns_name_sends_the_antennas_own_host_name() {
+    // The firmware redirects (307 to http://cudyap.net) any request whose Host is neither
+    // its IP nor `cudyap.net`, so a DNS-name url must not leak that name into Host.
+    let cudy = fake_cudy(vec![json(SAMPLE.to_string())], 1).await;
+    Mock::given(|r: &Request| {
+        r.headers.get("host").and_then(|h| h.to_str().ok()) != Some("cudyap.net")
+    })
+    .respond_with(
+        ResponseTemplate::new(307).insert_header("location", "http://cudyap.net/cgi-bin/luci"),
+    )
+    .with_priority(1)
+    .mount(&cudy)
+    .await;
+    let wh = MockServer::start().await;
+    let cfg = mesh_cfg(format!("http://localhost:{}", cudy.address().port()));
+    let client = CudyClient::new(&cfg).unwrap();
+    let webhook = WebhookClient::new(format!("{}/wh", wh.uri())).unwrap();
+    let r = run_mesh_check(&cfg, &client, &mut MeshState::new(), &webhook).await;
+    assert!(matches!(r.check, MeshCheck::Checked(_)), "{:?}", r.check);
+}
+
+#[tokio::test]
+async fn unreachable_says_nobody_watches_and_repeats_hourly() {
+    // 5 min interval: alert on the 2nd failed check, reminders 12 and 24 checks later.
+    let cudy = MockServer::start().await; // answers 404 to everything
+    let wh = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&wh)
+        .await;
+    let cfg = mesh_cfg(cudy.uri());
+    let good = fake_cudy(vec![json(SAMPLE.to_string())], 1).await;
+    let good_client = CudyClient::new(&mesh_cfg(good.uri())).unwrap();
+    let client = CudyClient::new(&cfg).unwrap();
+    let webhook = WebhookClient::new(format!("{}/wh", wh.uri())).unwrap();
+    let mut state = MeshState::new();
+    run_mesh_check(&cfg, &good_client, &mut state, &webhook).await;
+    let mut fired_at = Vec::new();
+    for n in 1..=27 {
+        if run_mesh_check(&cfg, &client, &mut state, &webhook)
+            .await
+            .fires
+            > 0
+        {
+            fired_at.push(n);
+        }
+    }
+    assert_eq!(fired_at, vec![2, 14, 26]);
+    for r in wh.received_requests().await.unwrap() {
+        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["event"], "mesh_unreachable");
+        let text = v["text"].as_str().unwrap();
+        assert!(text.contains("antennas are NOT being watched"), "{}", text);
+    }
+}
+
+#[tokio::test]
+async fn unreachable_since_startup_is_reminded_too() {
+    // Check 1 is only in the startup summary; the reminder follows an hour later.
+    let cudy = MockServer::start().await;
+    let wh = MockServer::start().await;
+    webhook_expect(&wh, serde_json::json!({ "event": "mesh_unreachable" }), 1).await;
+    let cfg = mesh_cfg(cudy.uri());
+    let client = CudyClient::new(&cfg).unwrap();
+    let webhook = WebhookClient::new(format!("{}/wh", wh.uri())).unwrap();
+    let mut state = MeshState::new();
+    let mut fired_at = Vec::new();
+    for n in 1..=14 {
+        if run_mesh_check(&cfg, &client, &mut state, &webhook)
+            .await
+            .fires
+            > 0
+        {
+            fired_at.push(n);
+        }
+    }
+    assert_eq!(fired_at, vec![13]);
+    wh.verify().await;
+}

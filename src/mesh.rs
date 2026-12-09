@@ -224,7 +224,10 @@ pub fn recovered_text(r: &NodeResult) -> String {
 }
 
 pub fn unreachable_text(url: &str, error: &str) -> String {
-    format!("⚠️ Mesh unreachable — {}: {}", url, error)
+    format!(
+        "⚠️ Mesh unreachable — antennas are NOT being watched ({}): {}",
+        url, error
+    )
 }
 
 pub fn reachable_text(url: &str) -> String {

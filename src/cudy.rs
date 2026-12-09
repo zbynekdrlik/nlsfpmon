@@ -7,7 +7,8 @@
 //! 4. `GET  {url}/cgi-bin/luci/admin/network/mesh/clients` — mesh node JSON.
 //!
 //! The web UI answers 403 to requests without a browser User-Agent, so every request
-//! carries one.
+//! carries one. It also redirects (307) any request whose `Host` is neither its own IP nor
+//! `cudyap.net`, so with a DNS-name url every request carries `Host: cudyap.net`.
 
 use crate::config::MeshConfig;
 use crate::mesh::{excerpt, parse_clients, NodeReport};
@@ -18,6 +19,9 @@ use std::time::Duration;
 
 pub const BROWSER_USER_AGENT: &str =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36";
+
+/// The only host name the antenna firmware accepts for itself.
+const ANTENNA_HOST: &str = "cudyap.net";
 
 /// Upper bound for one HTTP request to the antenna (LAN; normally milliseconds).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -111,7 +115,17 @@ pub struct CudyClient {
 
 impl CudyClient {
     pub fn new(cfg: &MeshConfig) -> Result<Self> {
+        let url = reqwest::Url::parse(&cfg.url).context("parse mesh url")?;
+        let mut headers = reqwest::header::HeaderMap::new();
+        // `Url::domain()` is `None` for an IP address, which the antenna accepts as is.
+        if url.domain().is_some() {
+            headers.insert(
+                reqwest::header::HOST,
+                reqwest::header::HeaderValue::from_static(ANTENNA_HOST),
+            );
+        }
         let http = reqwest::Client::builder()
+            .default_headers(headers)
             .user_agent(BROWSER_USER_AGENT)
             .cookie_store(true)
             .redirect(reqwest::redirect::Policy::none())
