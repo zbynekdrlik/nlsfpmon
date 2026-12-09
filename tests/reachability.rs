@@ -701,8 +701,11 @@ async fn duplicate_reminder_names_only_the_switches_still_affected() {
     r.cycle().await;
     r.set("b", |d| d.identity = Some("a_id".into()));
     r.set("c", |d| d.identity = Some("c_id".into()));
+    for _ in 0..10 {
+        assert!(r.cycle().await.is_empty(), "b coming back is not news");
+    }
     let mut later = vec![];
-    for _ in 0..61 {
+    for _ in 0..51 {
         later.extend(r.names().await);
     }
     assert_eq!(later, ["switch_duplicate a, b"]);
