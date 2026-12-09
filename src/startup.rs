@@ -2,6 +2,8 @@ use crate::config::Config;
 use crate::mesh::{MeshCheck, NodeStatus};
 use crate::monitor::SwitchObservation;
 use crate::speed::{format_mbps, parse_rate_mbps, resolve_expected};
+use crate::types::Event;
+use crate::webhook::WebhookClient;
 use std::fmt::Write;
 
 /// Build the multi-line Discord text for an `nlsfpmon_started` event.
@@ -175,6 +177,15 @@ pub fn build_summary_text(
         }
         let _ = writeln!(out);
     }
+    for (identity, members) in crate::switch_health::duplicate_identities(switches) {
+        let _ = writeln!(out, "⚠️ Same switch twice (wrong DNS name?)");
+        let _ = writeln!(
+            out,
+            "   {}",
+            crate::switch_health::duplicate_error(&members, &identity)
+        );
+        let _ = writeln!(out);
+    }
     for sw in unreachable {
         let _ = writeln!(out, "⚠️ {} UNREACHABLE", sw.display_name);
         if let Some(e) = &sw.error {
@@ -217,7 +228,21 @@ impl StartupSummary {
     }
 
     /// Post the summary if it is built and not delivered yet; a failed post stays pending.
-    pub async fn send(&mut self, _webhook: &crate::webhook::WebhookClient) {}
+    pub async fn send(&mut self, webhook: &WebhookClient) {
+        let Some(text) = self.text.clone().filter(|_| !self.sent) else {
+            return;
+        };
+        let event = Event {
+            event: "nlsfpmon_started",
+            text: Some(text),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            ..Default::default()
+        };
+        if webhook.post(&event).await.is_ok() {
+            self.mark_sent();
+            tracing::info!("startup summary posted");
+        }
+    }
 
     pub fn mark_sent(&mut self) {
         self.sent = true;

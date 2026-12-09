@@ -1,4 +1,5 @@
 use crate::config::Config;
+use crate::reachability::safe_error;
 use crate::types::{Clock, Event, PortStatsSource, SystemClock};
 use crate::webhook::WebhookClient;
 use chrono::Utc;
@@ -84,8 +85,8 @@ pub struct State {
     cycles_completed: u64,
     /// STP blocked state per (config switch name, bridge port interface).
     stp_blocked: HashMap<(String, String), bool>,
-    /// Config switch names whose bridge port role fetch is failing (warn once, info on recovery).
-    stp_fail_warned: std::collections::HashSet<String>,
+    /// Which switches / STP roles we fail to watch. Port state above is kept meanwhile.
+    health: crate::switch_health::SwitchHealth,
 }
 
 impl State {
@@ -95,7 +96,7 @@ impl State {
             warned_rates: std::collections::HashSet::new(),
             cycles_completed: 0,
             stp_blocked: HashMap::new(),
-            stp_fail_warned: std::collections::HashSet::new(),
+            health: Default::default(),
         }
     }
 
@@ -177,18 +178,19 @@ pub async fn run_cycle(
     webhook: &WebhookClient,
     clock: &dyn Clock,
 ) -> CycleResult {
+    webhook.begin_cycle();
     let mut fires = 0;
     let mut observations: Vec<SwitchObservation> = Vec::with_capacity(cfg.switches.len());
     let healthy_after = Duration::from_secs(cfg.healthy_after_reconnect_secs);
     for sw in &cfg.switches {
-        let identity = match source
+        let (identity, known_identity) = match source
             .fetch_identity(&sw.host, sw.port, &sw.username, &sw.password)
             .await
         {
-            Ok(id) => id,
+            Ok(id) => (id.clone(), Some(id)),
             Err(e) => {
-                tracing::warn!(switch = %sw.name, error = format!("{:#}", e), "identity fetch failed; using config name");
-                sw.name.clone()
+                tracing::warn!(switch = %sw.name, error = %safe_error(&format!("{:#}", e), &sw.password), "identity fetch failed; using config name");
+                (sw.name.clone(), None)
             }
         };
         let stats = match source
@@ -204,13 +206,14 @@ pub async fn run_cycle(
         {
             Ok(s) => s,
             Err(e) => {
-                tracing::warn!(switch = %identity, error = format!("{:#}", e), "poll failed, skipping switch this cycle");
+                let error = safe_error(&format!("{:#}", e), &sw.password);
+                tracing::warn!(switch = %identity, error = %error, "poll failed, skipping switch this cycle");
                 observations.push(SwitchObservation {
                     config_name: sw.name.clone(),
                     display_name: identity.clone(),
-                    identity: None,
+                    identity: known_identity,
                     reachable: false,
-                    error: Some(format!("{:#}", e)),
+                    error: Some(error),
                     ports: vec![],
                     bridge_ports: vec![],
                     bridge_error: None,
@@ -222,21 +225,9 @@ pub async fn run_cycle(
             .bridge_port_roles(&sw.name, &sw.host, sw.port, &sw.username, &sw.password)
             .await
         {
-            Ok(roles) => {
-                if state.stp_fail_warned.remove(&sw.name) {
-                    tracing::info!(switch = %identity, "bridge port role fetch recovered");
-                }
-                (roles, None)
-            }
-            Err(e) => {
-                let err = format!("{:#}", e);
-                if state.stp_fail_warned.insert(sw.name.clone()) {
-                    tracing::warn!(switch = %identity, error = %err, "bridge port role fetch failed; STP check skipped until it recovers");
-                } else {
-                    tracing::debug!(switch = %identity, error = %err, "bridge port role fetch still failing");
-                }
-                (vec![], Some(err))
-            }
+            Ok(roles) => (roles, None),
+            // Logged and alerted by `switch_health`.
+            Err(e) => (vec![], Some(safe_error(&format!("{:#}", e), &sw.password))),
         };
         for bp in &bridge_ports {
             fires += process_stp(&sw.name, &identity, bp, state, webhook).await;
@@ -244,7 +235,7 @@ pub async fn run_cycle(
         observations.push(SwitchObservation {
             config_name: sw.name.clone(),
             display_name: identity.clone(),
-            identity: None,
+            identity: known_identity,
             reachable: true,
             error: None,
             ports: stats.clone(),
@@ -266,11 +257,16 @@ pub async fn run_cycle(
                 )
                 .await;
             } else if ps.fcs_known {
-                fires += process_copper_fcs(&sw.name, &identity, &ps, state, webhook).await;
+                fires += process_fcs(&sw.name, &identity, &ps, state, webhook).await;
             }
             fires += process_speed(&sw.name, &identity, &ps, state, webhook, cfg).await;
         }
     }
+    let startup = state.cycles_completed == 0;
+    fires += state
+        .health
+        .report(cfg, &observations, startup, webhook, clock.now())
+        .await;
     state.cycles_completed += 1;
     CycleResult {
         fires,
@@ -294,17 +290,6 @@ async fn process_stp(
         other => other,
     };
     let decision = crate::stp::decide(prev, bp.role.as_deref());
-    if decision.next_blocked != state.stp_blocked.get(&k).copied() {
-        tracing::info!(
-            switch = %identity,
-            port = %bp.interface,
-            role = ?bp.role,
-            prev_blocked = ?prev,
-            next_blocked = ?decision.next_blocked,
-            event = ?decision.event,
-            "bridge port STP state change"
-        );
-    }
     let role = bp.role.clone().unwrap_or_default();
     let event = match decision.event {
         crate::stp::StpEvent::None => None,
@@ -319,20 +304,32 @@ async fn process_stp(
             ..Default::default()
         }),
     };
+    let event = event.map(|e| Event {
+        switch: Some(identity.to_string()),
+        port: Some(bp.interface.clone()),
+        role: Some(role),
+        timestamp: Utc::now().to_rfc3339(),
+        ..e
+    });
+    if decision.next_blocked != state.stp_blocked.get(&k).copied()
+        && !event.as_ref().is_some_and(|e| webhook.is_retry(e))
+    {
+        tracing::info!(
+            switch = %identity,
+            port = %bp.interface,
+            role = ?bp.role,
+            prev_blocked = ?prev,
+            next_blocked = ?decision.next_blocked,
+            event = ?decision.event,
+            "bridge port STP state change"
+        );
+    }
     let mut fired = 0;
-    if let Some(mut event) = event {
-        event.switch = Some(identity.to_string());
-        event.port = Some(bp.interface.clone());
-        event.role = Some(role);
-        event.timestamp = Utc::now().to_rfc3339();
-        match webhook.post(&event).await {
-            Ok(true) => fired = 1,
-            Ok(false) => {} // 4xx terminal — commit to avoid spam
-            Err(err) => {
-                tracing::warn!(error = %err, switch = %identity, port = %bp.interface, "STP webhook failed; will retry next cycle");
-                return 0;
-            }
+    if let Some(event) = event {
+        if webhook.post(&event).await.is_err() {
+            return 0; // state uncommitted: retried next cycle
         }
+        fired = 1;
     }
     match decision.next_blocked {
         Some(b) => {
@@ -420,26 +417,9 @@ async fn process_speed(
             next_low: prev_low,
         };
     }
-    if decision.next_low != cur.speed_low {
-        tracing::info!(
-            switch = %identity,
-            port = %ps.name,
-            running = ps.running,
-            rate = ?ps.rate,
-            expected_mbps = min_mbps,
-            expected_name = ?expectation.name,
-            expected_source = ?expectation.source,
-            macs = ?ps.macs,
-            prev_low = ?cur.speed_low,
-            next_low = ?decision.next_low,
-            fire = decision.fire,
-            "link speed state change"
-        );
-    }
-    let mut fired = 0;
-    if decision.fire {
+    let event = decision.fire.then(|| {
         let rate = ps.rate.clone().unwrap_or_default();
-        let event = Event {
+        Event {
             event: "port_speed_low",
             switch: Some(identity.to_string()),
             port: Some(ps.name.clone()),
@@ -458,29 +438,42 @@ async fn process_speed(
             device: expectation.name.clone(),
             timestamp: Utc::now().to_rfc3339(),
             ..Default::default()
-        };
-        match webhook.post(&event).await {
-            Ok(true) => fired = 1,
-            Ok(false) => {} // 4xx terminal — commit to avoid spam
-            Err(err) => {
-                tracing::warn!(error = %err, switch = %identity, port = %ps.name, "speed webhook failed; will retry next cycle");
-                // Keep speed_low uncommitted for the retry, but remember the expectation.
-                state.set(key, &ps.name, cur);
-                return 0;
-            }
         }
+    });
+    if decision.next_low != cur.speed_low && !event.as_ref().is_some_and(|e| webhook.is_retry(e)) {
+        tracing::info!(
+            switch = %identity,
+            port = %ps.name,
+            running = ps.running,
+            rate = ?ps.rate,
+            expected_mbps = min_mbps,
+            expected_name = ?expectation.name,
+            expected_source = ?expectation.source,
+            macs = ?ps.macs,
+            prev_low = ?cur.speed_low,
+            next_low = ?decision.next_low,
+            fire = decision.fire,
+            "link speed state change"
+        );
+    }
+    let mut fired = 0;
+    if let Some(event) = event {
+        if webhook.post(&event).await.is_err() {
+            // Keep speed_low uncommitted for the retry, but remember the expectation.
+            state.set(key, &ps.name, cur);
+            return 0;
+        }
+        fired = 1;
     }
     cur.speed_low = decision.next_low;
     state.set(key, &ps.name, cur);
     fired
 }
 
-/// Existing SFP logic: link up/down, FCS growth, healthy-after-reconnect. Returns 1 if posted.
-/// FCS growth check for a non-SFP port (#15). Unlike SFP ports there are no link
-/// up/down or healthy-after-reconnect alerts: devices are plugged in and out of copper
-/// ports all day. The counter is compared across cycles regardless of link state.
-/// Returns 1 if an alert was posted.
-async fn process_copper_fcs(
+/// FCS growth check alone, regardless of link state: the only counter check of a copper port
+/// (#15; no link up/down alerts there, devices are plugged in and out all day), and the check
+/// of an SFP port whose link changed or is down (#19). Returns 1 if an alert was posted.
+async fn process_fcs(
     key: &str,
     identity: &str,
     ps: &crate::types::PortStats,
@@ -496,7 +489,6 @@ async fn process_copper_fcs(
         delta,
     } = decision
     {
-        tracing::warn!(switch = %identity, port = %ps.name, prev_fcs = p, new_fcs = new, delta, "FCS errors grew on copper port");
         let event = Event {
             event: "fcs_error_grew",
             switch: Some(identity.to_string()),
@@ -507,14 +499,13 @@ async fn process_copper_fcs(
             timestamp: Utc::now().to_rfc3339(),
             ..Default::default()
         };
-        match webhook.post(&event).await {
-            Ok(true) => fires += 1,
-            Ok(false) => {} // 4xx terminal — commit to avoid spam
-            Err(err) => {
-                tracing::warn!(error = %err, switch = %identity, port = %ps.name, "webhook failed; will retry next cycle");
-                return 0;
-            }
+        if !webhook.is_retry(&event) {
+            tracing::warn!(switch = %identity, port = %ps.name, prev_fcs = p, new_fcs = new, delta, running = ps.running, "FCS errors grew");
         }
+        if webhook.post(&event).await.is_err() {
+            return 0; // state uncommitted: retried next cycle
+        }
+        fires = 1;
     } else if decision == Decision::Decreased {
         tracing::info!(switch = %identity, port = %ps.name, prev_fcs = ?prev.fcs, new_fcs = ps.fcs_error, "FCS counter decreased (reset); re-baselining");
     }
@@ -524,6 +515,7 @@ async fn process_copper_fcs(
     fires
 }
 
+/// SFP port: link up/down, FCS growth, healthy-after-reconnect. Returns the number of posts.
 async fn process_sfp_port(
     key: &str,
     identity: &str,
@@ -604,43 +596,36 @@ async fn process_sfp_port(
         }),
     };
 
-    // Fire webhook (if any) and decide whether to commit state.
-    let commit = match &webhook_event {
-        None => true,
-        Some(e) => match webhook.post(e).await {
-            Ok(true) => {
-                fires += 1;
-                true
-            }
-            Ok(false) => true, // 4xx terminal — commit to avoid spam
-            Err(err) => {
-                tracing::warn!(error = %err, switch = %identity, port = %ps.name, "webhook failed; will retry next cycle");
-                false
-            }
-        },
-    };
-
-    if commit {
-        let mut next = prev.clone();
-        next.running = Some(ps.running);
-        next.fcs = Some(ps.fcs_error);
-        match evt {
-            CycleEvent::PortDisconnected => {
-                next.healthy_reported = true;
-            }
-            CycleEvent::PortConnected => {
-                next.link_up_at = Some(now);
-                next.healthy_reported = false;
-            }
-            CycleEvent::FcsErrorGrew { .. } => {
-                next.healthy_reported = true;
-            }
-            CycleEvent::PortHealthyAfterReconnect => {
-                next.healthy_reported = true;
-            }
-            CycleEvent::None => {}
+    if let Some(e) = &webhook_event {
+        if webhook.post(e).await.is_err() {
+            return 0; // state uncommitted: retried next cycle
         }
-        state.set(key, &ps.name, next);
+        fires += 1;
+    }
+
+    let mut next = prev;
+    next.running = Some(ps.running);
+    match evt {
+        CycleEvent::PortConnected => {
+            next.link_up_at = Some(now);
+            next.healthy_reported = false;
+        }
+        CycleEvent::PortDisconnected
+        | CycleEvent::FcsErrorGrew { .. }
+        | CycleEvent::PortHealthyAfterReconnect => {
+            next.healthy_reported = true;
+        }
+        CycleEvent::None => {}
+    }
+    // `pick_event` does not look at the counter when the link changed or is down: those
+    // errors get their own alert, and do not cancel the healthy message of the new link.
+    let fcs_unchecked = !ps.running || evt == CycleEvent::PortConnected;
+    if !fcs_unchecked {
+        next.fcs = Some(ps.fcs_error);
+    }
+    state.set(key, &ps.name, next);
+    if fcs_unchecked {
+        fires += process_fcs(key, &identity, ps, state, webhook).await;
     }
     fires
 }
@@ -671,7 +656,10 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     let mut mesh_state = crate::mesh_monitor::MeshState::new();
     let mut mesh_next_due = tokio::time::Instant::now();
     let mut first_mesh: Option<crate::mesh::MeshCheck> = None;
+    let mut first_cycle = true;
     loop {
+        // An undelivered summary goes out before newer alerts (no-op once sent).
+        summary.send(&webhook).await;
         let result = run_cycle(&cfg, &mut state, source.clone(), &webhook, clock.as_ref()).await;
         tracing::debug!(fires = result.fires, "cycle complete");
 
@@ -694,30 +682,10 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             }
         }
 
-        if let Some(text) = summary.pending(&result.switches, first_mesh.as_ref(), &cfg) {
-            let event = Event {
-                event: "nlsfpmon_started",
-                switch: None,
-                port: None,
-                prev_fcs: None,
-                new_fcs: None,
-                delta: None,
-                rate: None,
-                expected: None,
-                device: None,
-                text: Some(text),
-                timestamp: Utc::now().to_rfc3339(),
-                ..Default::default()
-            };
-            match webhook.post(&event).await {
-                Ok(_) => {
-                    summary.mark_sent();
-                    tracing::info!("startup summary posted");
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "startup summary post failed; will retry next cycle");
-                }
-            }
+        if first_cycle {
+            first_cycle = false;
+            summary.pending(&result.switches, first_mesh.as_ref(), &cfg);
+            summary.send(&webhook).await;
         }
 
         tokio::time::sleep(interval).await;

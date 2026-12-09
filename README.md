@@ -2,7 +2,7 @@
 
 Monitors MikroTik switches (and optionally a Cudy mesh) and fires a webhook (n8n → Discord) on:
 
-- `fcs_error_grew` — FCS error counter grew on any ethernet port (SFP or copper; a counter reset re-baselines)
+- `fcs_error_grew` — FCS error counter grew on any ethernet port (SFP or copper, also across a link change or while the link is down; a counter reset re-baselines)
 - `port_disconnected` / `port_connected` / `port_healthy_after_reconnect` — SFP link changes only (copper ports get no up/down alerts)
 - `port_speed_low` — ANY ethernet port (copper or SFP) linked up below its EXPECTED speed:
   a device rule (`expected_speeds.devices`, by MAC — used when that MAC is the only one learned
@@ -16,21 +16,46 @@ Monitors MikroTik switches (and optionally a Cudy mesh) and fires a webhook (n8n
 - `port_blocked` / `port_unblocked` — a bridge port on any configured switch moved into / out of
   an STP blocking role (`alternate-port` or `backup-port`). Roles come from
   `/interface/bridge/port/print` + `/interface/bridge/port/monitor numbers=<ids> once`; an inactive
-  port (no role) keeps its last state. A failing role fetch is logged once per switch (warn) and
-  on recovery (info). Fields: `switch`, `port`, `role`, `text`, `timestamp`.
+  port (no role) keeps its last state. Fields: `switch`, `port`, `role`, `text`, `timestamp`.
+- `switch_unreachable` / `switch_reachable` — a switch cannot be polled (nothing on it is being
+  watched) / can be again. When ALL switches fail, one combined message names them all (DNS or the
+  monitor's own network); switches that recover in the same cycle share one message too. Port state
+  is kept, so what changed during the outage is reported after it. Fields: `switch` (names joined
+  by `, ` when combined), `error` (unreachable only), `text`, `timestamp`.
+- `stp_unreachable` / `stp_reachable` — the switch answers but its STP roles cannot be read, so
+  blocked ports on it are not being watched / are again. Not sent for a switch that is itself
+  unreachable. Same fields.
+- `switch_duplicate` / `switch_duplicate_resolved` — two configured switches answer with the same
+  RouterOS identity: a DNS name probably points to the wrong switch, so another one is not being
+  watched although every poll succeeds. Give every switch its own identity. Both entries stay
+  checked. `switch` = the config names; otherwise the same fields.
 - `mesh_fault` / `mesh_recovered` — a Cudy mesh node (optional `mesh:` config section) is no longer
   / again linked by cable. Rules: the `root` node needs `meshtype` `wired`; a `wired` node needs
-  `meshtype` `wired`, `backhaul` `eth` and (when reported) `state` `connected`; a node absent from
-  the mesh list is `missing`. Fields: `node`, `observed` (`backhaul wlan0`, `missing`,
-  `meshtype auto`, `state …`; `ok` on recovery), `expected`, `meshtype`, `backhaul`, `text`,
+  `meshtype` `wired`, `backhaul` `eth` and `state` `connected`; a node absent from the mesh list is
+  `missing`. A faulty node alerts again when its fault changes (e.g. from `meshtype auto` to
+  `missing`; not for another WiFi band). Fields: `node`, `observed` (`backhaul wlan0`, `missing`,
+  `meshtype auto, backhaul 5G WiFi`, `state …`; `ok` on recovery), `expected`, `meshtype`, `backhaul`, `text`,
   `timestamp`.
-- `mesh_unreachable` / `mesh_reachable` — login to or reading the mesh root failed / works again
-  (alert on the 2nd failed check in a row, repeated about every hour while it lasts; a failure at startup is in the summary, then repeated). Fields: `error` (unreachable only), `text`,
+- `mesh_unreachable` / `mesh_reachable` — login to or reading the mesh root failed / works again.
+  An answer that does not list the root itself is incomplete and counts as failed. Fields: `error` (unreachable only), `text`,
   `timestamp`.
-- `nlsfpmon_started` — one summary after the first poll cycle (includes blocked STP ports and the
-  mesh state: one OK line, or the faulty nodes / unreachable antenna)
+- `nlsfpmon_started` — one summary after the first poll cycle (includes unreachable and duplicate
+  switches, blocked STP ports and the mesh state: one OK line, or the faulty nodes / unreachable
+  antenna)
 
-All checks alert on TRANSITIONS only; what is already wrong at startup is listed in the summary.
+Faults alert on TRANSITIONS only; what is already wrong at startup is listed in the summary.
+
+"Cannot watch" alerts (`switch_unreachable`, `stp_unreachable`, `switch_duplicate`,
+`mesh_unreachable`) share one set of rules: sent on the 2nd failed check in a row, repeated about
+every hour while it lasts, then one recovery message saying how long it lasted (also when the alert
+itself could not be delivered). A failure at startup is in the summary, then repeated hourly.
+
+### Delivery
+
+Only a 2xx answer counts as delivered. After anything else (4xx, 5xx, redirect, timeout) the alert
+or summary is sent again on the next check for as long as the condition lasts. Failed posts may cost
+about 15-25 s per poll cycle; after that the rest wait for the next cycle, so a hanging webhook does
+not stop the polling. An undelivered alert is logged once (warn), then hourly.
 
 ### Mesh check (Cudy AP3600)
 
@@ -40,7 +65,7 @@ granularity) the monitor logs in to the mesh root's web UI like a browser
 `POST /cgi-bin/luci/` with `luci_password = sha256hex(sha256hex(password + salt) + token)`; session
 in the `sysauth` cookie; always a browser User-Agent, otherwise the UI answers 403) and reads
 `GET /cgi-bin/luci/admin/network/mesh/clients`. An expired session is detected (403 / redirect /
-login HTML) and re-logged in once. Every check logs one info line (`mesh check`) with all nodes'
+login HTML) and re-logged in once; any other failed read makes the next check log in afresh. Every check logs one info line (`mesh check`) with all nodes'
 `meshtype`/`backhaul`/`state`/status; the raw JSON is logged at debug.
 
 See `docs/superpowers/specs/2026-05-07-nlsfpmon-design.md`.

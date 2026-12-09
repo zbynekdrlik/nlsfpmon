@@ -8,5 +8,6 @@ pub mod reachability;
 pub mod speed;
 pub mod startup;
 pub mod stp;
+pub mod switch_health;
 pub mod types;
 pub mod webhook;

@@ -4,6 +4,8 @@ sfp_name_prefix: "sfp"
 healthy_after_reconnect_secs: 900
 # Alert (port_speed_low) when any running port negotiates below this rate. Default 1000 (1 Gbit/s).
 min_link_speed_mbps: 1000
+# host: DNS name or IP; a name survives an IP change. Every switch needs its own RouterOS identity
+# (/system identity): two entries answering with the same one alert as switch_duplicate.
 switches:
   - name: switch-1
     host: 10.77.8.1

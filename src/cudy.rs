@@ -10,8 +10,8 @@
 //! carries one. It also redirects (307) any request whose `Host` is neither its own IP nor
 //! `cudyap.net`, so with a DNS-name url every request carries `Host: cudyap.net`.
 
-use crate::config::MeshConfig;
-use crate::mesh::{excerpt, parse_clients, NodeReport};
+use crate::config::{MeshConfig, MeshNodeConfig};
+use crate::mesh::{check_complete, excerpt, parse_clients, NodeReport};
 use anyhow::{anyhow, Context, Result};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -110,6 +110,7 @@ pub struct CudyClient {
     base: String,
     username: String,
     password: String,
+    nodes: Vec<MeshNodeConfig>,
     logged_in: AtomicBool,
 }
 
@@ -137,6 +138,7 @@ impl CudyClient {
             base: cfg.url.trim_end_matches('/').to_string(),
             username: cfg.username.clone(),
             password: cfg.password.clone(),
+            nodes: cfg.nodes.clone(),
             logged_in: AtomicBool::new(false),
         })
     }
@@ -147,34 +149,37 @@ impl CudyClient {
 
     /// Mesh node reports; logs in first when needed and once more when the session expired.
     pub async fn fetch_clients(&self) -> Result<Vec<NodeReport>> {
-        let fresh = !self.logged_in.load(Ordering::Relaxed);
+        // The session counts as good again only after an understood answer: any failure
+        // (also a cancelled check) makes the next check log in afresh.
+        let fresh = !self.logged_in.swap(false, Ordering::Relaxed);
         if fresh {
             self.login().await?;
         }
         let body = match self.get_clients().await? {
             ClientsReply::Body(b) => b,
             ClientsReply::NeedsLogin(why) if fresh => {
-                self.logged_in.store(false, Ordering::Relaxed);
                 return Err(anyhow!("mesh clients refused right after login: {}", why));
             }
             ClientsReply::NeedsLogin(why) => {
                 tracing::info!(url = %self.base, reason = %why, "mesh session expired; logging in again");
-                self.logged_in.store(false, Ordering::Relaxed);
                 self.login().await?;
                 match self.get_clients().await? {
                     ClientsReply::Body(b) => b,
                     ClientsReply::NeedsLogin(why) => {
-                        self.logged_in.store(false, Ordering::Relaxed);
                         return Err(anyhow!("mesh clients refused after re-login: {}", why));
                     }
                 }
             }
         };
         tracing::debug!(url = %self.base, body = %body, "mesh clients raw body");
-        parse_clients(&body).map_err(|e| {
-            tracing::warn!(url = %self.base, error = %e, "mesh clients answer not understood");
-            anyhow!(e)
-        })
+        let reports = parse_clients(&body)
+            .and_then(|r| check_complete(&self.nodes, &r).map(|()| r))
+            .map_err(|e| {
+                tracing::warn!(url = %self.base, error = %e, "mesh clients answer not usable");
+                anyhow!(e)
+            })?;
+        self.logged_in.store(true, Ordering::Relaxed);
+        Ok(reports)
     }
 
     async fn get_clients(&self) -> Result<ClientsReply> {
@@ -280,7 +285,6 @@ impl CudyClient {
                 if got_session { "set" } else { "not set" }
             ));
         }
-        self.logged_in.store(true, Ordering::Relaxed);
         tracing::info!(url = %self.base, user = %self.username, "mesh login ok");
         Ok(())
     }

@@ -20,22 +20,103 @@ pub enum Outcome {
     Recovered { down_for: Duration },
 }
 
+/// Failures in a row before the alert: one blip is not an outage.
+const ALERT_AFTER_FAILS: u32 = 2;
+/// While nobody is watching, repeat the alert this often.
+const REMIND_AFTER: Duration = Duration::from_secs(3600);
+
 #[derive(Debug, Clone, Default)]
-pub struct Reachability {}
+pub struct Reachability {
+    /// Failures in a row.
+    streak: u32,
+    /// First failure of the current outage.
+    since: Option<Instant>,
+    /// First good observation after it, while the recovery is not delivered yet.
+    recovered_at: Option<Instant>,
+    /// When the owner was last told (alert, reminder or startup summary); `None` = not told.
+    told_at: Option<Instant>,
+    /// An alert was due, delivered or not: the recovery must be told.
+    alert_due: bool,
+}
 
 impl Reachability {
-    pub fn observe(&mut self, _ok: bool, _startup: bool, _now: Instant) -> Outcome {
-        Outcome::Quiet
+    /// `startup` = the first check after start, which the startup summary reports.
+    pub fn observe(&mut self, ok: bool, startup: bool, now: Instant) -> Outcome {
+        if ok {
+            self.streak = 0;
+            let Some(since) = self.since.filter(|_| self.alert_due) else {
+                *self = Self::default();
+                return Outcome::Quiet;
+            };
+            let end = *self.recovered_at.get_or_insert(now);
+            return Outcome::Recovered {
+                down_for: end.saturating_duration_since(since),
+            };
+        }
+        self.streak = self.streak.saturating_add(1);
+        self.since.get_or_insert(now);
+        self.recovered_at = None;
+        if startup {
+            self.told_at = Some(now);
+            self.alert_due = true;
+        }
+        let due = match self.told_at {
+            Some(t) => now.saturating_duration_since(t) >= REMIND_AFTER,
+            None => self.streak >= ALERT_AFTER_FAILS,
+        };
+        if !due {
+            return Outcome::Quiet;
+        }
+        self.alert_due = true;
+        Outcome::Alert
     }
 
-    pub fn alert_delivered(&mut self, _now: Instant) {}
+    /// An outage by the rules above (not just one failed check).
+    pub fn is_outage(&self) -> bool {
+        self.told_at.is_some() || self.streak >= ALERT_AFTER_FAILS
+    }
 
-    pub fn recovery_delivered(&mut self) {}
+    /// First failure in a row (for logging once per outage).
+    pub fn just_failed(&self) -> bool {
+        self.streak == 1
+    }
+
+    /// Not checked this time: later failures are not "in a row" with earlier ones.
+    pub fn not_checked(&mut self) {
+        self.streak = 0;
+        if !self.alert_due {
+            self.since = None;
+        }
+    }
+
+    pub fn alert_delivered(&mut self, now: Instant) {
+        self.told_at = Some(now);
+        self.alert_due = true;
+    }
+
+    pub fn recovery_delivered(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// `35 min`, `2 h 5 min`.
-pub fn human_duration(_d: Duration) -> String {
-    String::new()
+pub fn human_duration(d: Duration) -> String {
+    let min = d.as_secs().div_ceil(60).max(1);
+    match (min / 60, min % 60) {
+        (0, m) => format!("{} min", m),
+        (h, 0) => format!("{} h", h),
+        (h, m) => format!("{} h {} min", h, m),
+    }
+}
+
+/// Error text safe to post: the password (should a library ever echo it) removed, shortened.
+pub fn safe_error(error: &str, password: &str) -> String {
+    let clean = if password.is_empty() {
+        error.to_string()
+    } else {
+        error.replace(password, "<redacted>")
+    };
+    crate::mesh::excerpt(&clean)
 }
 
 #[cfg(test)]
