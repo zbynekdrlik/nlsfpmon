@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::reachability::safe_error;
-use crate::types::{Clock, Event, PortStatsSource, SystemClock};
+use crate::types::{Clock, Event, Polled, PortStatsSource, SystemClock};
 use crate::webhook::WebhookClient;
 use chrono::Utc;
 use std::collections::HashMap;
@@ -63,6 +63,8 @@ pub struct SwitchObservation {
     pub ports: Vec<crate::types::PortStats>,
     /// STP roles of the bridge ports (empty when unreachable or the fetch failed).
     pub bridge_ports: Vec<crate::types::BridgePortRole>,
+    /// Why the link rates are unknown this cycle (switch reachable, read failed).
+    pub rate_error: Option<String>,
     /// Why the bridge port roles are unknown this cycle (switch reachable, fetch failed).
     pub bridge_error: Option<String>,
 }
@@ -77,6 +79,8 @@ pub struct CycleResult {
 /// the RouterOS identity can fall back to the config name on a failed lookup, which would
 /// otherwise make every port look new (and fire spurious alerts).
 pub struct State {
+    /// Text of the startup summary while it is not delivered.
+    pub unsent_summary: Option<String>,
     inner: HashMap<(String, String), PortState>,
     /// (switch, port, raw rate) already warned about as unparseable (warn once, not every poll).
     warned_rates: std::collections::HashSet<(String, String, String)>,
@@ -92,6 +96,7 @@ pub struct State {
 impl State {
     pub fn new() -> Self {
         Self {
+            unsent_summary: None,
             inner: HashMap::new(),
             warned_rates: std::collections::HashSet::new(),
             cycles_completed: 0,
@@ -193,7 +198,10 @@ pub async fn run_cycle(
                 (sw.name.clone(), None)
             }
         };
-        let stats = match source
+        let Polled {
+            ports: stats,
+            rate_error,
+        } = match source
             .poll(
                 &sw.name,
                 &sw.host,
@@ -217,6 +225,7 @@ pub async fn run_cycle(
                     ports: vec![],
                     bridge_ports: vec![],
                     bridge_error: None,
+                    rate_error: None,
                 });
                 continue;
             }
@@ -241,6 +250,7 @@ pub async fn run_cycle(
             ports: stats.clone(),
             bridge_ports,
             bridge_error,
+            rate_error,
         });
         for ps in stats {
             // Order matters: process_sfp_port writes back a copy of the whole PortState it
@@ -642,7 +652,6 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         healthy_after_reconnect_secs = cfg.healthy_after_reconnect_secs,
         "starting monitor"
     );
-    let mut summary = crate::startup::StartupSummary::new();
     let mesh_client = match &cfg.mesh {
         Some(m) => {
             tracing::info!(url = %m.url, nodes = m.nodes.len(), interval_secs = m.poll_interval_secs, "mesh check enabled");
@@ -655,14 +664,11 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     };
     let mut mesh_state = crate::mesh_monitor::MeshState::new();
     let mut mesh_next_due = tokio::time::Instant::now();
-    let mut first_mesh: Option<crate::mesh::MeshCheck> = None;
-    let mut first_cycle = true;
     loop {
-        // An undelivered summary goes out before newer alerts (no-op once sent).
-        summary.send(&webhook).await;
         let result = run_cycle(&cfg, &mut state, source.clone(), &webhook, clock.as_ref()).await;
         tracing::debug!(fires = result.fires, "cycle complete");
 
+        let mut mesh = None;
         // The mesh check rides the poll loop on its own (longer) interval: it runs in the
         // first cycle (for the startup summary), then whenever its interval has elapsed.
         if let (Some(mesh_cfg), Some(client)) = (&cfg.mesh, &mesh_client) {
@@ -678,14 +684,18 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                 )
                 .await;
                 tracing::debug!(fires = r.fires, "mesh check complete");
-                first_mesh.get_or_insert(r.check);
+                mesh = Some(r.check);
             }
         }
 
-        if first_cycle {
-            first_cycle = false;
-            summary.pending(&result.switches, first_mesh.as_ref(), &cfg);
-            summary.send(&webhook).await;
+        if state.cycles_completed == 1 {
+            // Built once, from the cycle whose faults were baselined, and resent unchanged.
+            state.unsent_summary = Some(crate::startup::build_summary_text(
+                &result.switches,
+                mesh.as_ref(),
+                &cfg,
+            ));
+            crate::startup::send_summary(&mut state.unsent_summary, &webhook).await;
         }
 
         tokio::time::sleep(interval).await;

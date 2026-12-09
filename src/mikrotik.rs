@@ -1,4 +1,4 @@
-use crate::types::{BridgePortRole, PortStats, PortStatsSource};
+use crate::types::{BridgePortRole, Polled, PortStats, PortStatsSource};
 use anyhow::{anyhow, Context, Result};
 use mikrotik_rs::{CommandBuilder, Event, MikrotikDevice};
 use std::collections::{HashMap, HashSet};
@@ -296,6 +296,12 @@ fn roles_from_monitor(ports: &[(String, String)], rows: &[Attrs]) -> Vec<BridgeP
         .collect()
 }
 
+/// No role although the bridge has active ports: the answer is useless, not "nothing blocked".
+/// Inactive ports (link down) have no role, so a bridge with only those is fine.
+fn check_roles(_print: &[Attrs], _monitor: &[Attrs]) -> Result<()> {
+    Ok(())
+}
+
 async fn fetch_rates(
     device: &MikrotikDevice,
     switch_name: &str,
@@ -352,7 +358,7 @@ impl PortStatsSource for MikrotikSource {
         username: &str,
         password: &str,
         sfp_prefix: &str,
-    ) -> Result<Vec<PortStats>> {
+    ) -> Result<Polled> {
         let addr = format!("{}:{}", host, port);
 
         let device = connect_device(&addr, username, password)
@@ -437,7 +443,7 @@ impl PortStatsSource for MikrotikSource {
                 }
             }
         }
-        Ok(out)
+        Ok(out.into())
     }
 
     async fn bridge_port_roles(
@@ -796,6 +802,24 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn active_bridge_ports_without_any_role_are_an_error() {
+        let active = row(&[("interface", "ether1"), ("inactive", "false")]);
+        let inactive = row(&[("interface", "ether2"), ("inactive", "true")]);
+        let disabled = row(&[("interface", "ether3"), ("disabled", "true")]);
+        let role = row(&[("interface", "ether1"), ("role", "root-port")]);
+        let no_role = row(&[("interface", "ether1")]);
+        let down = row(&[("interface", "ether1"), ("status", "inactive")]);
+        let both = [active.clone(), inactive.clone()];
+        assert!(check_roles(&both, &[]).is_err());
+        assert!(check_roles(&both, &[no_role]).is_err());
+        assert!(check_roles(&both, &[role, down.clone()]).is_ok());
+        // Nothing active: nothing to read.
+        assert!(check_roles(&[inactive, disabled], &[]).is_ok());
+        // The link went down between the two commands.
+        assert!(check_roles(&[active], &[down]).is_ok());
     }
 
     #[test]

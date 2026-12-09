@@ -368,7 +368,7 @@ async fn unreachable_alerts_once_and_recovers() {
     let webhook = WebhookClient::new(format!("{}/wh", wh.uri())).unwrap();
     let mut state = MeshState::new();
     let mut checks = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..5 {
         checks.push(run_mesh_check(&cfg, &client, &mut state, &webhook, &SystemClock).await);
     }
     let MeshCheck::Unreachable(err) = &checks[1].check else {
@@ -735,4 +735,24 @@ async fn session_answering_something_else_is_healed_by_a_fresh_login() {
     // Not a 403 or login page, so it is not recognised as an expired session.
     let p = posts(vec![good(), json("{}".into()), good()], 2, vec![]).await;
     assert!(p.is_empty(), "{:?}", p);
+}
+
+#[tokio::test]
+async fn mesh_fault_that_ended_before_it_could_be_delivered_is_told_as_recovered() {
+    let bad = || json(sample_with(|v| stage_on_wlan(v)));
+    let p = posts(
+        vec![good(), bad(), bad(), good(), good(), good()],
+        1,
+        vec![503, 503, 503],
+    )
+    .await;
+    assert_eq!(
+        events(&p),
+        [
+            "mesh_fault",     // 503
+            "mesh_fault",     // 503
+            "mesh_recovered", // 503
+            "mesh_recovered"
+        ]
+    );
 }

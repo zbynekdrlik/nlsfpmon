@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use nlsfpmon::config::{Config, SwitchConfig};
 use nlsfpmon::monitor::{run_cycle, State};
-use nlsfpmon::types::{BridgePortRole, Clock, PortStats, PortStatsSource};
+use nlsfpmon::types::{BridgePortRole, Clock, Polled, PortStats, PortStatsSource};
 use nlsfpmon::webhook::WebhookClient;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -18,6 +18,7 @@ struct Dev {
     role: &'static str,
     up: bool,
     stp_ok: bool,
+    rates_ok: bool,
 }
 
 /// Devices by host name, changed by the test between cycles.
@@ -46,12 +47,17 @@ impl PortStatsSource for Net {
         _: &str,
         password: &str,
         _: &str,
-    ) -> anyhow::Result<Vec<PortStats>> {
+    ) -> anyhow::Result<Polled> {
         let d = self.dev(host);
         if !d.up {
             anyhow::bail!("connect {}: timeout (login {})", host, password);
         }
-        Ok(d.ports)
+        let mut polled = Polled::from(d.ports);
+        if !d.rates_ok {
+            polled.ports.iter_mut().for_each(|p| p.rate = None);
+            polled.rate_error = Some("ethernet trap".into());
+        }
+        Ok(polled)
     }
 
     async fn bridge_port_roles(
@@ -138,6 +144,7 @@ impl Rig {
                     role: "root-port",
                     up: true,
                     stp_ok: true,
+                    rates_ok: true,
                 },
             );
         }
@@ -230,6 +237,7 @@ async fn lost_switch_alerts_on_second_failure_repeats_hourly_and_recovers() {
     }
     assert_eq!(fired, [2, 62, 122]);
     r.set("stage", |d| d.up = true);
+    assert!(r.cycle().await.is_empty(), "one good check proves nothing");
     let p = r.cycle().await;
     assert_eq!(names(&p), ["switch_reachable stage_id"]);
     assert_eq!(
@@ -261,6 +269,7 @@ async fn switch_unreachable_and_reachable_are_retried_until_delivered() {
     }
     assert!(r.cycle().await.is_empty());
     r.set("stage", |d| d.up = true);
+    assert!(r.cycle().await.is_empty(), "one good check proves nothing");
     r.answer(&[503]);
     for _ in 0..2 {
         assert_eq!(r.names().await, ["switch_reachable stage_id"]);
@@ -319,6 +328,7 @@ async fn all_switches_lost_is_one_message_naming_them() {
     }
     assert_eq!(reminders.len(), 1);
     r.set_all(true);
+    assert!(r.cycle().await.is_empty(), "one good check proves nothing");
     let p = r.cycle().await;
     assert_eq!(names(&p), ["switch_reachable router_id, foh1_id, stage_id"]);
     assert!(r.cycle().await.is_empty());
@@ -349,9 +359,9 @@ async fn faults_that_happened_during_the_outage_are_reported_after_it() {
             "port_blocked stage_id",
             "port_disconnected stage_id",
             "port_speed_low stage_id",
-            "switch_reachable stage_id",
         ]
     );
+    assert_eq!(r.names().await, ["switch_reachable stage_id"]);
 }
 
 #[tokio::test]
@@ -376,6 +386,7 @@ async fn failing_stp_fetch_alerts_repeats_and_recovers() {
     }
     assert_eq!(reminders, ["stp_unreachable foh1_id"]);
     r.set("foh1", |d| d.stp_ok = true);
+    assert!(r.cycle().await.is_empty(), "one good check proves nothing");
     let p = r.cycle().await;
     assert_eq!(names(&p), ["stp_reachable foh1_id"]);
     assert!(p[0]["text"]
@@ -395,8 +406,11 @@ async fn stp_failures_around_a_switch_outage_are_not_in_a_row() {
     r.cycle().await;
     assert_eq!(r.names().await, ["switch_unreachable foh1_id"]);
     r.set("foh1", |d| d.up = true);
-    assert_eq!(r.names().await, ["switch_reachable foh1_id"]);
-    assert_eq!(r.names().await, ["stp_unreachable foh1_id"]);
+    assert!(r.cycle().await.is_empty());
+    assert_eq!(
+        r.names().await,
+        ["switch_reachable foh1_id", "stp_unreachable foh1_id"]
+    );
 }
 
 #[tokio::test]
@@ -420,6 +434,7 @@ async fn two_names_answering_as_one_switch_alert() {
     r.set("stage", |d| d.identity = None);
     assert!(r.cycle().await.is_empty());
     r.set("stage", |d| d.identity = Some("stage_id".into()));
+    assert!(r.cycle().await.is_empty(), "one good check proves nothing");
     let p = r.cycle().await;
     assert_eq!(names(&p), ["switch_duplicate_resolved foh1, stage"]);
     assert!(r.cycle().await.is_empty());
@@ -501,6 +516,7 @@ async fn stp_recovery_and_duplicate_events_are_retried_after_503() {
     r.cycle().await;
     assert_eq!(r.names().await, ["stp_unreachable foh1_id"]);
     r.set("foh1", |d| d.stp_ok = true);
+    assert!(r.cycle().await.is_empty(), "one good check proves nothing");
     r.answer(&[503]);
     for _ in 0..2 {
         assert_eq!(r.names().await, ["stp_reachable foh1_id"]);
@@ -515,9 +531,212 @@ async fn stp_recovery_and_duplicate_events_are_retried_after_503() {
     }
     assert!(r.cycle().await.is_empty());
     r.set("stage", |d| d.identity = Some("stage_id".into()));
+    assert!(r.cycle().await.is_empty(), "one good check proves nothing");
     r.answer(&[503]);
     for _ in 0..2 {
         assert_eq!(r.names().await, ["switch_duplicate_resolved foh1, stage"]);
     }
     assert!(r.cycle().await.is_empty());
+}
+
+#[tokio::test]
+async fn fault_that_ended_while_the_webhook_was_down_is_told_by_its_recovery() {
+    let mut r = Rig::new(&["foh1"]).await;
+    r.cycle().await;
+    r.set("foh1", |d| {
+        d.role = "alternate-port";
+        d.ports[0] = port("sfp1", 0, false, "");
+        d.ports[1].rate = Some("100Mbps".into());
+    });
+    r.answer(&[503; 8]); // two cycles of three faults, one of two recoveries
+    r.cycle().await;
+    assert_eq!(
+        r.names().await,
+        [
+            "port_blocked foh1_id",
+            "port_disconnected foh1_id",
+            "port_speed_low foh1_id"
+        ]
+    );
+    r.set("foh1", |d| {
+        d.role = "root-port";
+        d.ports[0] = port("sfp1", 0, true, "10Gbps");
+        d.ports[1].rate = Some("1Gbps".into());
+    });
+    for _ in 0..2 {
+        assert_eq!(
+            r.names().await,
+            ["port_unblocked foh1_id", "port_connected foh1_id"]
+        );
+    }
+    assert!(r.cycle().await.is_empty());
+}
+
+#[tokio::test]
+async fn undelivered_block_stays_open_while_the_role_is_unknown() {
+    let mut r = Rig::new(&["foh1"]).await;
+    r.cycle().await;
+    r.set("foh1", |d| d.role = "alternate-port");
+    r.answer(&[503]);
+    r.cycle().await;
+    r.set("foh1", |d| d.role = "disabled-port");
+    assert!(r.cycle().await.is_empty());
+    r.set("foh1", |d| d.role = "alternate-port");
+    assert_eq!(r.names().await, ["port_blocked foh1_id"]);
+    r.set("foh1", |d| d.role = "root-port");
+    assert_eq!(r.names().await, ["port_unblocked foh1_id"]);
+    assert!(r.cycle().await.is_empty());
+}
+
+#[tokio::test]
+async fn faults_on_a_switch_first_seen_after_startup_are_told() {
+    let mut r = Rig::new(&["foh1", "stage"]).await;
+    r.set("stage", |d| {
+        d.up = false;
+        d.role = "alternate-port";
+        d.ports = vec![
+            port("sfp1", 0, false, ""),
+            port("sfp2", 0, true, "10Gbps"),
+            port("sfp3", 0, false, ""),
+            port("ether1", 0, true, "100Mbps"),
+        ];
+    });
+    r.cycle().await;
+    r.cycle().await;
+    r.set("stage", |d| d.up = true);
+    assert_eq!(
+        r.names().await,
+        ["port_blocked stage_id", "port_speed_low stage_id"]
+    );
+    r.answer(&[503]);
+    for _ in 0..2 {
+        assert_eq!(
+            r.cycle().await[0]["text"],
+            "✅ Switch reachable again — stage_id (not watched for 2 min). \
+             SFP ports down on stage_id: sfp1, sfp3"
+        );
+    }
+    // A later outage: these ports are known, only changes are news.
+    r.set("stage", |d| d.up = false);
+    for _ in 0..20 {
+        r.cycle().await;
+    }
+    r.set("stage", |d| d.up = true);
+    r.cycle().await;
+    let p = r.cycle().await;
+    assert_eq!(names(&p), ["switch_reachable stage_id"]);
+    assert!(!p[0]["text"].as_str().unwrap().contains("SFP"));
+}
+
+#[tokio::test]
+async fn failing_rate_read_alerts_and_recovers_but_one_unknown_rate_does_not() {
+    let mut r = Rig::new(&["foh1", "stage"]).await;
+    r.set("stage", |d| d.ports[1].rate = None);
+    r.cycle().await;
+    r.set("foh1", |d| d.rates_ok = false);
+    assert!(r.cycle().await.is_empty());
+    r.answer(&[503]);
+    r.cycle().await;
+    let p = r.cycle().await;
+    assert_eq!(names(&p), ["rate_unreachable foh1_id"]);
+    assert_eq!(p[0]["error"], "ethernet trap");
+    assert_eq!(
+        p[0]["text"],
+        "⚠️ Link speeds unreadable — slow links on foh1_id (foh1.lan) are NOT being watched: \
+         ethernet trap"
+    );
+    // The switch itself goes away: only that is told.
+    r.set("foh1", |d| d.up = false);
+    r.cycle().await;
+    assert_eq!(r.names().await, ["switch_unreachable foh1_id"]);
+    r.set("foh1", |d| {
+        d.up = true;
+        d.rates_ok = true;
+    });
+    assert!(r.cycle().await.is_empty());
+    let p = r.cycle().await;
+    assert_eq!(
+        names(&p),
+        ["switch_reachable foh1_id", "rate_reachable foh1_id"]
+    );
+    assert!(p[1]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("✅ Link speeds readable again — foh1_id (not watched for "));
+    assert!(r.cycle().await.is_empty());
+}
+
+#[tokio::test]
+async fn switch_answering_without_any_port_is_not_being_watched() {
+    let mut r = Rig::new(&["foh1", "stage"]).await;
+    r.cycle().await;
+    r.set("foh1", |d| d.ports.clear());
+    r.cycle().await;
+    let p = r.cycle().await;
+    assert_eq!(names(&p), ["switch_unreachable foh1_id"]);
+    assert_eq!(p[0]["error"], "the switch reported no ethernet ports");
+}
+
+#[tokio::test]
+async fn failed_identity_lookup_keeps_the_known_name_in_port_alerts() {
+    let mut r = Rig::new(&["foh1"]).await;
+    r.cycle().await;
+    r.set("foh1", |d| {
+        d.identity = None;
+        d.ports[0] = port("sfp1", 0, false, "");
+    });
+    assert_eq!(r.names().await, ["port_disconnected foh1_id"]);
+}
+
+#[tokio::test]
+async fn duplicate_reminder_names_only_the_switches_still_affected() {
+    let mut r = Rig::new(&["a", "b", "c"]).await;
+    r.cycle().await;
+    for n in ["b", "c"] {
+        r.set(n, |d| d.identity = Some("a_id".into()));
+    }
+    r.cycle().await;
+    assert_eq!(r.names().await, ["switch_duplicate a, b, c"]);
+    r.set("b", |d| d.identity = None); // lookup failed: still counted
+    r.cycle().await;
+    r.set("b", |d| d.identity = Some("a_id".into()));
+    r.set("c", |d| d.identity = Some("c_id".into()));
+    let mut later = vec![];
+    for _ in 0..61 {
+        later.extend(r.names().await);
+    }
+    assert_eq!(later, ["switch_duplicate a, b"]);
+}
+
+#[tokio::test]
+async fn old_startup_summary_arrives_before_newer_alerts() {
+    let mut r = Rig::new(&["foh1", "stage"]).await;
+    let hang = Arc::new(Mutex::new(true));
+    let wh = MockServer::start().await;
+    let h = hang.clone();
+    Mock::given(method("POST"))
+        .respond_with(move |_: &Request| {
+            let delay = if *h.lock().unwrap() { 5 } else { 0 };
+            ResponseTemplate::new(200).set_delay(Duration::from_secs(delay))
+        })
+        .mount(&wh)
+        .await;
+    let ms = Duration::from_millis;
+    r.webhook = WebhookClient::with_limits(wh.uri(), ms(100), ms(150)).unwrap();
+    r.wh = wh;
+    r.cycle().await;
+    r.state.unsent_summary = Some("started".into());
+    for n in ["foh1", "stage"] {
+        r.set(n, |d| d.role = "alternate-port");
+    }
+    r.cycle().await; // uses up the time failed posts may cost
+    *hang.lock().unwrap() = false;
+    let got: Vec<_> = r
+        .cycle()
+        .await
+        .iter()
+        .map(|p| p["event"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(got, ["nlsfpmon_started", "port_blocked", "port_blocked"]);
+    assert!(r.state.unsent_summary.is_none());
 }

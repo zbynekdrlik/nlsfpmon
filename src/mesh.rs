@@ -442,6 +442,27 @@ mod tests {
     }
 
     #[test]
+    fn connection_state_is_no_new_fault_when_something_else_is_wrong() {
+        let mac = "AA:AA:AA:AA:AA:03";
+        let kind = |state, meshtype, backhaul| {
+            evaluate_node(
+                &node("FOH2", mac, MeshRole::Wired),
+                &[report(mac, Some(state), Some(meshtype), Some(backhaul))],
+            )
+            .fault_kind()
+        };
+        assert_eq!(
+            kind("connected", "auto", "5G WiFi"),
+            kind("disconnected", "auto", "5G WiFi")
+        );
+        assert_eq!(
+            kind("disconnected", "wired", "eth").as_deref(),
+            Some("state")
+        );
+        assert_eq!(kind("connected", "wired", "eth"), None);
+    }
+
+    #[test]
     fn missing_node_is_a_fault() {
         let n = node("FOH2", "AA:AA:AA:AA:AA:03", MeshRole::Wired);
         let r = evaluate_node(

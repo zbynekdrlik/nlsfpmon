@@ -197,55 +197,20 @@ pub fn build_summary_text(
     out.trim_end().to_string()
 }
 
-/// The `nlsfpmon_started` message, built ONCE from the first cycle (the cycle whose slow
-/// ports are baselined) and resent unchanged if posting fails, so a retry never drops a
-/// baselined port or lists a port that already got its own alert.
-#[derive(Debug, Default)]
-pub struct StartupSummary {
-    text: Option<String>,
-    sent: bool,
-}
-
-impl StartupSummary {
-    pub fn new() -> Self {
-        Self::default()
+/// Post the `nlsfpmon_started` summary if there is an undelivered one; a failed post keeps it.
+pub async fn send_summary(unsent: &mut Option<String>, webhook: &WebhookClient) {
+    if unsent.is_none() {
+        return;
     }
-
-    /// Text to post after this cycle, or `None` once sent.
-    pub fn pending(
-        &mut self,
-        switches: &[SwitchObservation],
-        mesh: Option<&MeshCheck>,
-        cfg: &Config,
-    ) -> Option<String> {
-        if self.sent {
-            return None;
-        }
-        let text = self
-            .text
-            .get_or_insert_with(|| build_summary_text(switches, mesh, cfg));
-        Some(text.clone())
-    }
-
-    /// Post the summary if it is built and not delivered yet; a failed post stays pending.
-    pub async fn send(&mut self, webhook: &WebhookClient) {
-        let Some(text) = self.text.clone().filter(|_| !self.sent) else {
-            return;
-        };
-        let event = Event {
-            event: "nlsfpmon_started",
-            text: Some(text),
-            timestamp: chrono::Utc::now().to_rfc3339(),
-            ..Default::default()
-        };
-        if webhook.post(&event).await.is_ok() {
-            self.mark_sent();
-            tracing::info!("startup summary posted");
-        }
-    }
-
-    pub fn mark_sent(&mut self) {
-        self.sent = true;
+    let event = Event {
+        event: "nlsfpmon_started",
+        text: unsent.clone(),
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        ..Default::default()
+    };
+    if webhook.post(&event).await.is_ok() {
+        *unsent = None;
+        tracing::info!("startup summary posted");
     }
 }
 
@@ -307,6 +272,7 @@ mod tests {
             ports,
             bridge_ports: vec![],
             bridge_error: None,
+            rate_error: None,
         }
     }
 
@@ -588,33 +554,6 @@ mod tests {
         assert!(!text.contains("🐢"), "{}", text);
     }
 
-    #[test]
-    fn startup_summary_text_frozen_from_first_cycle_until_sent() {
-        let mut first_sw = copper("ether1", true, Some("100Mbps"));
-        first_sw.name = "ether1".into();
-        let cycle0 = vec![obs("router", true, None, vec![first_sw])];
-        // Later cycle: rate unknown, different port slow.
-        let cycle1 = vec![obs(
-            "router",
-            true,
-            None,
-            vec![
-                copper("ether1", true, None),
-                copper("ether2", true, Some("10Mbps")),
-            ],
-        )];
-        let mut s = StartupSummary::new();
-        let t0 = s
-            .pending(&cycle0, None, &cfg())
-            .expect("text on first cycle");
-        assert!(t0.contains("router / ether1: 100Mbps"), "{}", t0);
-        // Post failed (5xx): retry must resend the cycle-0 text, not a rebuilt one.
-        let t1 = s.pending(&cycle1, None, &cfg()).expect("still pending");
-        assert_eq!(t0, t1);
-        s.mark_sent();
-        assert!(s.pending(&cycle1, None, &cfg()).is_none());
-    }
-
     #[tokio::test]
     async fn refused_startup_summary_is_sent_again_until_delivered() {
         use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
@@ -629,15 +568,15 @@ mod tests {
             .mount(&server)
             .await;
         let webhook = crate::webhook::WebhookClient::new(server.uri()).unwrap();
-        let mut s = StartupSummary::new();
-        s.send(&webhook).await; // nothing built yet: no post
-        s.pending(
+        let mut unsent = None;
+        send_summary(&mut unsent, &webhook).await; // nothing built yet: no post
+        unsent = Some(build_summary_text(
             &[obs("stage", false, Some("connect timeout"), vec![])],
             None,
             &cfg(),
-        );
+        ));
         for _ in 0..4 {
-            s.send(&webhook).await;
+            send_summary(&mut unsent, &webhook).await;
         }
         let got = server.received_requests().await.unwrap();
         assert_eq!(got.len(), 2, "refused once, delivered once, then silent");
@@ -645,6 +584,18 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&got[1].body).unwrap();
         assert_eq!(v["event"], "nlsfpmon_started");
         assert!(v["text"].as_str().unwrap().contains("stage UNREACHABLE"));
+    }
+
+    #[test]
+    fn summary_says_when_link_speeds_are_unknown() {
+        let mut a = obs("foh1", true, None, vec![]);
+        a.rate_error = Some("trap".into());
+        let text = build_summary_text(&[a], None, &cfg());
+        assert!(
+            text.contains("⚠️ foh1: link speeds unknown (trap)"),
+            "{}",
+            text
+        );
     }
 
     #[test]

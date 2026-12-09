@@ -243,6 +243,19 @@ mod tests {
 
     #[tokio::test]
     async fn errors_never_carry_the_webhook_url() {
+        // n8n names the path in its answer.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(404)
+                    .set_body_string("webhook \"POST secret-path\" is not registered"),
+            )
+            .mount(&server)
+            .await;
+        let client = WebhookClient::new(format!("{}/secret-path", server.uri())).unwrap();
+        let err = client.post(&sample_event()).await.unwrap_err();
+        assert!(!format!("{:#}", err).contains("secret-path"), "{:#}", err);
+
         let client = WebhookClient::new("http://127.0.0.1:1/secret-path".into()).unwrap();
         let err = client.post(&sample_event()).await.unwrap_err();
         assert!(!format!("{:#}", err).contains("secret-path"), "{:#}", err);

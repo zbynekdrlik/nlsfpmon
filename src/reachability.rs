@@ -165,7 +165,9 @@ mod tests {
         r.observe(false, false, t + mins(1));
         r.alert_delivered(t + mins(1));
         let want = Outcome::Recovered { down_for: mins(35) };
-        assert_eq!(r.observe(true, false, t + mins(35)), want);
+        // One good check proves nothing yet.
+        assert_eq!(r.observe(true, false, t + mins(35)), Outcome::Quiet);
+        assert_eq!(r.observe(true, false, t + mins(36)), want);
         assert_eq!(r.observe(true, false, t + mins(40)), want);
         r.recovery_delivered();
         assert_eq!(r.observe(true, false, t + mins(41)), Outcome::Quiet);
@@ -178,8 +180,9 @@ mod tests {
         let mut r = Reachability::default();
         r.observe(false, false, t);
         assert_eq!(r.observe(false, false, t + mins(1)), Outcome::Alert);
+        r.observe(true, false, t + mins(20));
         assert_eq!(
-            r.observe(true, false, t + mins(20)),
+            r.observe(true, false, t + mins(21)),
             Outcome::Recovered { down_for: mins(20) }
         );
     }
@@ -191,10 +194,56 @@ mod tests {
         assert_eq!(r.observe(false, true, t), Outcome::Quiet);
         assert_eq!(r.observe(false, false, t + mins(1)), Outcome::Quiet);
         assert_eq!(r.observe(false, false, t + mins(60)), Outcome::Alert);
+        r.observe(true, false, t + mins(61));
         assert_eq!(
-            r.observe(true, false, t + mins(61)),
+            r.observe(true, false, t + mins(62)),
             Outcome::Recovered { down_for: mins(61) }
         );
+    }
+
+    /// Deliver everything; the minutes at which an alert / a recovery went out.
+    fn run(minutes: u32, ok: impl Fn(u32) -> bool) -> (Vec<u32>, Vec<u32>) {
+        let t = Instant::now();
+        let mut r = Reachability::default();
+        let (mut alerts, mut recoveries) = (vec![], vec![]);
+        for m in 0..minutes {
+            let now = t + mins(m);
+            match r.observe(ok(m), false, now) {
+                Outcome::Quiet => {}
+                Outcome::Alert => {
+                    r.alert_delivered(now);
+                    alerts.push(m);
+                }
+                Outcome::Recovered { .. } => {
+                    r.recovery_delivered();
+                    recoveries.push(m);
+                }
+            }
+        }
+        (alerts, recoveries)
+    }
+
+    #[test]
+    fn single_good_checks_do_not_end_an_outage() {
+        let (alerts, recoveries) = run(120, |m| m % 3 == 2);
+        assert_eq!(alerts, [1, 61]);
+        assert!(recoveries.is_empty());
+    }
+
+    #[test]
+    fn slow_flapping_alerts_at_most_every_15_minutes() {
+        let (alerts, recoveries) = run(240, |m| m % 4 >= 2);
+        assert!(alerts.windows(2).all(|w| w[1] - w[0] >= 15), "{:?}", alerts);
+        assert!(alerts.len() > 8, "{:?}", alerts);
+        assert_eq!(alerts.len(), recoveries.len());
+    }
+
+    #[test]
+    fn lasting_outage_right_after_another_is_told_within_15_minutes() {
+        // Down 0-1, good 2-4, down for good from 5.
+        let (alerts, recoveries) = run(100, |m| (2..5).contains(&m));
+        assert_eq!(alerts, [1, 16, 76]);
+        assert_eq!(recoveries, [3]);
     }
 
     #[test]
