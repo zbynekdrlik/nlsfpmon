@@ -82,20 +82,21 @@ mod tests {
             .await;
         let url = format!("{}/wh", server.uri());
         let client = WebhookClient::new(url).unwrap();
-        let ok = client.post(&sample_event()).await.unwrap();
-        assert!(ok);
+        client.post(&sample_event()).await.unwrap();
     }
 
     #[tokio::test]
-    async fn returns_false_on_4xx() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(404))
-            .mount(&server)
-            .await;
-        let client = WebhookClient::new(format!("{}/wh", server.uri())).unwrap();
-        let ok = client.post(&sample_event()).await.unwrap();
-        assert!(!ok);
+    async fn every_4xx_is_an_error_so_the_alert_is_retried() {
+        for status in [400, 404, 429] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            let client = WebhookClient::new(format!("{}/wh", server.uri())).unwrap();
+            let err = client.post(&sample_event()).await.unwrap_err();
+            assert!(err.to_string().contains(&status.to_string()), "{}", err);
+        }
     }
 
     #[tokio::test]

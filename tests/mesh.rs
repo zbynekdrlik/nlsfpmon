@@ -338,7 +338,7 @@ async fn unreachable_alerts_once_and_recovers() {
             ResponseTemplate::new(500).set_body_string("boom"),
             json(SAMPLE.to_string()),
         ],
-        1,
+        3, // every failed clients fetch forces a fresh login on the next check
     )
     .await;
     let wh = MockServer::start().await;
@@ -430,7 +430,7 @@ async fn single_failed_fetch_does_not_alert() {
             ResponseTemplate::new(500).set_body_string("boom"),
             json(SAMPLE.to_string()),
         ],
-        1,
+        2, // the failed fetch forces a fresh login
     )
     .await;
     let wh = MockServer::start().await;
