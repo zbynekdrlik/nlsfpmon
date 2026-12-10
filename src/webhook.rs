@@ -68,12 +68,12 @@ impl WebhookClient {
         *lock(&self.lost) = Duration::ZERO;
     }
 
-    /// The same alert failed and was logged recently: the caller need not log it again.
     /// Drop an undelivered event that is no longer wanted (e.g. the port became ignored).
     pub fn forget(&self, event: &Event) {
         lock(&self.undelivered).remove(&key(event));
     }
 
+    /// The same alert failed and was logged recently: the caller need not log it again.
     pub fn is_retry(&self, event: &Event) -> bool {
         lock(&self.undelivered)
             .get(&key(event))
