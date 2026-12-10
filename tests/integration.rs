@@ -1570,3 +1570,38 @@ async fn speed_ok_is_retried_after_webhook_503() {
         ["port_speed_low", "port_speed_ok", "port_speed_ok"]
     );
 }
+
+#[tokio::test]
+async fn other_mac_at_the_same_slow_rate_is_not_reported_ok() {
+    let m = ["AA:AA:AA:AA:AA:25"];
+    let other = ["BB:BB:BB:BB:BB:01"];
+    let posts = speed_posts(
+        cfg_with_expectations,
+        vec![
+            vec![dev("ether4", true, Some("2.5Gbps"), &m)],
+            vec![dev("ether4", true, Some("1Gbps"), &m)], // slow alert
+            vec![dev("ether4", true, Some("1Gbps"), &other)], // unlisted MAC: still not OK
+            vec![dev("ether4", true, Some("1Gbps"), &m)],
+        ],
+        &[],
+    )
+    .await;
+    assert!(!names(&posts).contains(&"port_speed_ok"), "{:?}", posts);
+}
+
+#[tokio::test]
+async fn device_back_at_full_speed_without_a_learned_mac_is_reported_ok() {
+    let m = ["AA:AA:AA:AA:AA:25"];
+    let posts = speed_posts(
+        cfg_with_expectations,
+        vec![
+            vec![dev("ether4", true, Some("2.5Gbps"), &m)],
+            vec![dev("ether4", true, Some("1Gbps"), &m)], // slow alert
+            vec![dev("ether4", false, None, &[])],
+            vec![dev("ether4", true, Some("2.5Gbps"), &[])], // quiet device, no MAC: 2.5G is OK
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(names(&posts), ["port_speed_low", "port_speed_ok"]);
+}
