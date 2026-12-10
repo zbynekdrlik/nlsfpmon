@@ -45,6 +45,10 @@ pub struct PortState {
     /// Cycles a slow-link alert was deferred during the current link-up because no MAC
     /// was learned yet (see `SPEED_MAC_GRACE_CYCLES`). Reset when the port goes down.
     pub speed_grace_used: u8,
+    /// The owner knows this port as slow (alert delivered, or slow in the startup summary)
+    /// and has not been told yet that it runs at its expected speed again (`port_speed_ok`).
+    /// Kept across an unplug, so a replug at full speed is told too.
+    pub speed_told: bool,
 }
 
 /// A port polled right after link-up often has no learned MAC yet, so a device rule
@@ -447,6 +451,36 @@ async fn process_speed(
             next_low: prev_low,
         };
     }
+    // Right after link-up no MAC may be learned yet, so a device rule may not apply: 1G could
+    // still be too slow for a 2.5G device. Tell "OK again" only once the expectation is sure.
+    let mac_pending = ps.macs.is_empty()
+        && expectation.source != crate::speed::ExpectationSource::Device
+        && !cfg.expected_speeds.devices.is_empty();
+    let recovered = cur.speed_told
+        && !decision.fire
+        && ps.running
+        && rate_mbps.is_some_and(|r| r >= min_mbps)
+        && !mac_pending;
+    let ok_event = recovered.then(|| {
+        let rate = ps.rate.clone().unwrap_or_default();
+        Event {
+            event: "port_speed_ok",
+            switch: Some(identity.to_string()),
+            port: Some(ps.name.clone()),
+            text: Some(crate::speed::ok_text(
+                identity,
+                &ps.name,
+                expectation.name.as_deref(),
+                &rate,
+                min_mbps,
+            )),
+            rate: Some(rate),
+            expected: Some(crate::speed::format_mbps(min_mbps)),
+            device: expectation.name.clone(),
+            timestamp: Utc::now().to_rfc3339(),
+            ..Default::default()
+        }
+    });
     let event = decision.fire.then(|| {
         let rate = ps.rate.clone().unwrap_or_default();
         Event {
@@ -486,6 +520,7 @@ async fn process_speed(
             "link speed state change"
         );
     }
+    let event = event.or(ok_event);
     let mut fired = 0;
     if let Some(event) = event {
         if webhook.post(&event).await.is_err() {
@@ -495,7 +530,14 @@ async fn process_speed(
         }
         fired = 1;
     }
+    if recovered {
+        tracing::info!(switch = %identity, port = %ps.name, rate = ?ps.rate, expected_mbps = min_mbps, "slow link runs at its expected speed again; told");
+        cur.speed_told = false;
+    }
     cur.speed_low = decision.next_low;
+    if cur.speed_low == Some(true) {
+        cur.speed_told = true;
+    }
     state.set(key, &ps.name, cur);
     fired
 }
@@ -844,6 +886,7 @@ mod tests {
             speed_low: None,
             device_expectation: None,
             speed_grace_used: 0,
+            speed_told: false,
         };
         let evt = pick_event(
             &prev,
@@ -867,6 +910,7 @@ mod tests {
             speed_low: None,
             device_expectation: None,
             speed_grace_used: 0,
+            speed_told: false,
         };
         let evt = pick_event(
             &prev,
@@ -890,6 +934,7 @@ mod tests {
             speed_low: None,
             device_expectation: None,
             speed_grace_used: 0,
+            speed_told: false,
         };
         let evt = pick_event(
             &prev,
@@ -913,6 +958,7 @@ mod tests {
             speed_low: None,
             device_expectation: None,
             speed_grace_used: 0,
+            speed_told: false,
         };
         let evt = pick_event(&prev, true, 0, Duration::from_secs(900), t0());
         assert_eq!(evt, CycleEvent::None);
@@ -931,6 +977,7 @@ mod tests {
             speed_low: None,
             device_expectation: None,
             speed_grace_used: 0,
+            speed_told: false,
         };
         let evt = pick_event(
             &prev,

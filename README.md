@@ -13,6 +13,9 @@ Monitors MikroTik switches (and optionally a Cudy mesh) and fires a webhook (n8n
   cycles late (the device behind it may still turn out to be a listed one). Fires on the transition (link came up slow, or rate dropped); ports already
   slow when the daemon starts are listed in the `nlsfpmon_started` summary instead.
   The rate comes from `/interface/ethernet/monitor once`.
+- `port_speed_ok` — a port reported slow (alert, or slow in the startup summary) runs at its
+  expected speed again, also after an unplug/replug in between. Told once; while device rules
+  exist it waits until a MAC is learned, so a 2.5G device back at 1G is not reported OK.
 - `port_blocked` / `port_unblocked` — a bridge port on any configured switch moved into / out of
   an STP blocking role (`alternate-port` or `backup-port`). Roles come from
   `/interface/bridge/port/print` + `/interface/bridge/port/monitor numbers=<ids> once`; an inactive

@@ -150,6 +150,25 @@ pub fn alert_text(
     )
 }
 
+/// Discord text for a `port_speed_ok` event: a slow link runs at its expected speed again.
+pub fn ok_text(
+    switch: &str,
+    port: &str,
+    device: Option<&str>,
+    rate: &str,
+    expected_mbps: u64,
+) -> String {
+    let dev = device.map(|d| format!(" ({})", d)).unwrap_or_default();
+    format!(
+        "✅ Link speed OK again — {} / {}{}: {}, expected {}",
+        switch,
+        port,
+        dev,
+        rate,
+        format_mbps(expected_mbps)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

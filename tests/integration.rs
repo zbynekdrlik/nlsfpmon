@@ -1417,3 +1417,156 @@ async fn ethernet_without_fcs_counter_never_alerts() {
     }
     server.verify().await;
 }
+
+/// Runs `cycles` against a webhook that answers `statuses` in order, then 200, and returns
+/// the `event`/`text` pairs of every speed post it received (failed ones included).
+async fn speed_posts(
+    cfg_of: fn(String) -> Config,
+    cycles: Vec<Vec<PortStats>>,
+    statuses: &[u16],
+) -> Vec<(String, String)> {
+    let server = MockServer::start().await;
+    let answers: Arc<Mutex<Vec<u16>>> = Arc::new(Mutex::new(statuses.to_vec()));
+    Mock::given(method("POST"))
+        .respond_with(move |_: &wiremock::Request| {
+            let mut a = answers.lock().unwrap();
+            let status = if a.is_empty() { 200 } else { a.remove(0) };
+            ResponseTemplate::new(status)
+        })
+        .mount(&server)
+        .await;
+    let url = format!("{}/wh", server.uri());
+    let cfg = cfg_of(url.clone());
+    let webhook = WebhookClient::new(url).unwrap();
+    let n = cycles.len();
+    let source = Arc::new(MockSource::new("sw", cycles));
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    for _ in 0..n {
+        run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
+    }
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).unwrap())
+        .filter(|v| v["event"].as_str().unwrap_or("").starts_with("port_speed"))
+        .map(|v| {
+            (
+                v["event"].as_str().unwrap().to_string(),
+                v["text"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect()
+}
+
+fn names(posts: &[(String, String)]) -> Vec<&str> {
+    posts.iter().map(|(e, _)| e.as_str()).collect()
+}
+
+#[tokio::test]
+async fn slow_link_back_at_expected_speed_tells_it_once() {
+    let m = ["AA:AA:AA:AA:AA:25"];
+    let posts = speed_posts(
+        cfg_with_expectations,
+        vec![
+            vec![dev("ether3", true, Some("2.5Gbps"), &m)],
+            vec![dev("ether3", true, Some("10Mbps"), &m)], // slow alert
+            vec![dev("ether3", true, Some("2.5Gbps"), &m)], // back: told
+            vec![dev("ether3", true, Some("2.5Gbps"), &m)],
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(names(&posts), ["port_speed_low", "port_speed_ok"]);
+    assert_eq!(
+        posts[1].1,
+        "✅ Link speed OK again — sw / ether3 (stream-snv): 2.5Gbps, expected 2.5Gbps"
+    );
+}
+
+#[tokio::test]
+async fn slow_link_replugged_at_expected_speed_tells_it() {
+    let posts = speed_posts(
+        cfg,
+        vec![
+            vec![eth("ether1", true, Some("1Gbps"))],
+            vec![eth("ether1", true, Some("100Mbps"))], // slow alert
+            vec![eth("ether1", false, None)],
+            vec![eth("ether1", true, Some("1Gbps"))], // back: told
+            vec![eth("ether1", false, None)],
+            vec![eth("ether1", true, Some("1Gbps"))], // nothing new
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(names(&posts), ["port_speed_low", "port_speed_ok"]);
+}
+
+#[tokio::test]
+async fn slow_link_listed_at_startup_tells_when_back() {
+    let posts = speed_posts(
+        cfg,
+        vec![
+            vec![eth("ether1", true, Some("100Mbps"))], // baseline, in the summary
+            vec![eth("ether1", true, Some("1Gbps"))],   // back: told
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(names(&posts), ["port_speed_ok"]);
+}
+
+#[tokio::test]
+async fn link_never_slow_never_tells_ok() {
+    let posts = speed_posts(
+        cfg,
+        vec![
+            vec![eth("ether1", true, Some("1Gbps"))],
+            vec![eth("ether1", false, None)],
+            vec![eth("ether1", true, Some("1Gbps"))],
+            vec![eth("ether1", true, Some("2.5Gbps"))],
+        ],
+        &[],
+    )
+    .await;
+    assert!(posts.is_empty(), "{:?}", posts);
+}
+
+#[tokio::test]
+async fn no_ok_before_the_device_mac_is_learned_again() {
+    let m = ["AA:AA:AA:AA:AA:25"];
+    let posts = speed_posts(
+        cfg_with_expectations,
+        vec![
+            vec![dev("ether4", true, Some("2.5Gbps"), &m)],
+            vec![dev("ether4", true, Some("1Gbps"), &m)], // slow alert
+            vec![dev("ether4", false, None, &[])],
+            vec![dev("ether4", true, Some("1Gbps"), &[])], // no MAC yet: 1G may still be slow
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(names(&posts), ["port_speed_low"]);
+}
+
+#[tokio::test]
+async fn speed_ok_is_retried_after_webhook_503() {
+    let posts = speed_posts(
+        cfg,
+        vec![
+            vec![eth("ether1", true, Some("1Gbps"))],
+            vec![eth("ether1", true, Some("100Mbps"))], // slow alert (200)
+            vec![eth("ether1", true, Some("1Gbps"))],   // ok: 503
+            vec![eth("ether1", true, Some("1Gbps"))],   // ok: retried, 200
+            vec![eth("ether1", true, Some("1Gbps"))],   // nothing more
+        ],
+        &[200, 503], // slow alert, first ok
+    )
+    .await;
+    assert_eq!(
+        names(&posts),
+        ["port_speed_low", "port_speed_ok", "port_speed_ok"]
+    );
+}
