@@ -1426,17 +1426,13 @@ async fn speed_posts(
     statuses: &[u16],
 ) -> Vec<(String, String)> {
     let server = MockServer::start().await;
-    for s in statuses {
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(*s))
-            .up_to_n_times(1)
-            .with_priority(1)
-            .mount(&server)
-            .await;
-    }
+    let answers: Arc<Mutex<Vec<u16>>> = Arc::new(Mutex::new(statuses.to_vec()));
     Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200))
-        .with_priority(2)
+        .respond_with(move |_: &wiremock::Request| {
+            let mut a = answers.lock().unwrap();
+            let status = if a.is_empty() { 200 } else { a.remove(0) };
+            ResponseTemplate::new(status)
+        })
         .mount(&server)
         .await;
     let url = format!("{}/wh", server.uri());
@@ -1566,7 +1562,7 @@ async fn speed_ok_is_retried_after_webhook_503() {
             vec![eth("ether1", true, Some("1Gbps"))],   // ok: retried, 200
             vec![eth("ether1", true, Some("1Gbps"))],   // nothing more
         ],
-        &[200, 200, 503], // summary, slow alert, first ok
+        &[200, 503], // slow alert, first ok
     )
     .await;
     assert_eq!(
