@@ -125,6 +125,10 @@ pub struct Config {
     /// Per-device / per-port expected link speeds overriding `min_link_speed_mbps`.
     #[serde(default)]
     pub expected_speeds: ExpectedSpeeds,
+    /// Devices (MAC -> name) whose copper port gets no `fcs_error_grew` alerts (#24): the
+    /// Cudy mesh antennas, whose links keep counting FCS errors. SFP ports are never ignored.
+    #[serde(default)]
+    pub fcs_ignore_devices: BTreeMap<String, String>,
     pub switches: Vec<SwitchConfig>,
     /// Cudy mesh backhaul check; `None` = off.
     #[serde(default)]
@@ -163,6 +167,10 @@ impl Config {
             }
         }
         cfg.expected_speeds.devices = devices;
+        cfg.fcs_ignore_devices = std::mem::take(&mut cfg.fcs_ignore_devices)
+            .into_iter()
+            .map(|(mac, name)| (mac.trim().to_ascii_uppercase(), name))
+            .collect();
         if let Some(mesh) = cfg.mesh.as_mut() {
             mesh.url = mesh.url.trim().trim_end_matches('/').to_string();
             for n in &mut mesh.nodes {

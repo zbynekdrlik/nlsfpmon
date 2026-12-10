@@ -95,6 +95,7 @@ fn cfg(url: String) -> Config {
         healthy_after_reconnect_secs: 900,
         min_link_speed_mbps: 1000,
         expected_speeds: Default::default(),
+        fcs_ignore_devices: Default::default(),
         switches: vec![SwitchConfig {
             name: "config-name-fallback".into(),
             host: "10.0.0.1".into(),
@@ -1693,4 +1694,129 @@ async fn device_rule_taking_over_in_the_same_link_up_lowers_the_bar() {
     )
     .await;
     assert_eq!(names(&posts), ["port_speed_low", "port_speed_ok"]);
+}
+
+fn fcs_port(name: &str, fcs: u64, macs: &[&str]) -> PortStats {
+    PortStats {
+        name: name.into(),
+        fcs_error: fcs,
+        fcs_known: true,
+        running: true,
+        sfp: name.starts_with("sfp"),
+        rate: Some("10Gbps".into()),
+        macs: macs.iter().map(|m| m.to_string()).collect(),
+    }
+}
+
+#[tokio::test]
+async fn fcs_growth_on_an_antenna_copper_port_is_not_alerted() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let url = format!("{}/wh", server.uri());
+    let mut cfg = cfg(url.clone());
+    cfg.fcs_ignore_devices
+        .insert("D4:0D:AB:03:6C:78".into(), "cudy-foh1".into());
+    let webhook = WebhookClient::new(url).unwrap();
+    let ant = ["D4:0D:AB:03:6C:78", "AA:BB:CC:00:00:01"]; // antenna + a wifi client
+    let source = Arc::new(MockSource::new(
+        "router",
+        vec![
+            vec![
+                fcs_port("ether7", 4812, &ant),
+                fcs_port("ether2", 5, &[]),
+                fcs_port("sfp-sfpplus1", 0, &ant),
+            ],
+            vec![
+                fcs_port("ether7", 4846, &ant),    // antenna port: quiet
+                fcs_port("ether2", 9, &[]),        // other copper: alerts
+                fcs_port("sfp-sfpplus1", 3, &ant), // uplink: alerts
+            ],
+            vec![
+                fcs_port("ether7", 4846, &[]), // antenna gone, no new growth
+                fcs_port("ether2", 9, &[]),
+                fcs_port("sfp-sfpplus1", 3, &ant),
+            ],
+        ],
+    ));
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    for _ in 0..3 {
+        run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
+    }
+    let mut ports: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).unwrap())
+        .filter(|v| v["event"] == "fcs_error_grew")
+        .map(|v| v["port"].as_str().unwrap().to_string())
+        .collect();
+    ports.sort();
+    assert_eq!(ports, ["ether2", "sfp-sfpplus1"]);
+}
+
+#[test]
+fn fcs_ignore_macs_are_normalised() {
+    let dir = std::env::temp_dir().join(format!("nlsfpmon-fcs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("c.yaml");
+    std::fs::write(
+        &p,
+        "webhook_url: http://x/wh\nfcs_ignore_devices:\n  \" d4:0d:ab:03:6c:78 \": cudy-foh1\nswitches:\n  - { name: r, host: h, username: u, password: p }\n",
+    )
+    .unwrap();
+    let c = Config::load(&p).unwrap();
+    assert_eq!(
+        c.fcs_ignore_devices
+            .get("D4:0D:AB:03:6C:78")
+            .map(String::as_str),
+        Some("cudy-foh1")
+    );
+}
+
+#[tokio::test]
+async fn copper_uplink_carrying_several_antennas_still_alerts() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let url = format!("{}/wh", server.uri());
+    let mut cfg = cfg(url.clone());
+    for (m, n) in [
+        ("D4:0D:AB:03:6C:78", "foh1"),
+        ("D4:0D:AB:03:67:04", "stage"),
+    ] {
+        cfg.fcs_ignore_devices.insert(m.into(), n.into());
+    }
+    let webhook = WebhookClient::new(url).unwrap();
+    let both = [
+        "D4:0D:AB:03:6C:78",
+        "D4:0D:AB:03:67:04",
+        "AA:BB:CC:00:00:01",
+    ];
+    let source = Arc::new(MockSource::new(
+        "sw",
+        vec![
+            vec![fcs_port("ether1", 0, &both)],
+            vec![fcs_port("ether1", 5, &both)], // copper uplink, not an antenna port
+        ],
+    ));
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    for _ in 0..2 {
+        run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
+    }
+    let n = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| String::from_utf8_lossy(&r.body).contains("fcs_error_grew"))
+        .count();
+    assert_eq!(n, 1);
 }
