@@ -49,6 +49,9 @@ pub struct PortState {
     /// and has not been told yet that it runs at its expected speed again (`port_speed_ok`).
     /// Kept across an unplug, so a replug at full speed is told too.
     pub speed_told: Option<SpeedTold>,
+    /// FCS-ignored device (#24) last matched on this copper port. Kept while the link stays up
+    /// and no MAC is learned (the antenna's MAC aged out, or the MAC table read failed).
+    pub fcs_ignored: Option<String>,
 }
 
 /// What the owner was last told about a slow port (see `PortState::speed_told`).
@@ -294,8 +297,13 @@ pub async fn run_cycle(
                 )
                 .await;
             } else if ps.fcs_known {
-                let ignored = fcs_ignored_device(cfg, &ps);
-                fires += process_fcs(&sw.name, &identity, &ps, ignored, state, webhook).await;
+                let mut port = state.get(&sw.name, &ps.name);
+                let ignored = fcs_ignored_device(cfg, &ps, port.fcs_ignored.as_deref());
+                // Growth counted up to the link drop is still the device's; forget it after.
+                port.fcs_ignored = ignored.clone().filter(|_| ps.running);
+                state.set(&sw.name, &ps.name, port);
+                fires +=
+                    process_fcs(&sw.name, &identity, &ps, ignored.as_deref(), state, webhook).await;
             }
             fires += process_speed(&sw.name, &identity, &ps, state, webhook, cfg).await;
         }
@@ -606,6 +614,12 @@ async fn process_fcs(
     ) = (&decision, ignored)
     {
         tracing::info!(switch = %identity, port = %ps.name, device, prev_fcs = p, new_fcs = new, delta, "FCS errors grew on an FCS-ignored device's port; not alerted");
+        webhook.forget(&Event {
+            event: "fcs_error_grew",
+            switch: Some(identity.to_string()),
+            port: Some(ps.name.clone()),
+            ..Default::default()
+        });
     } else if let Decision::Fire {
         prev: p,
         new,
@@ -640,13 +654,22 @@ async fn process_fcs(
 
 /// The FCS-ignored device (#24) a copper port leads to: exactly one of the listed MACs is
 /// learned there. A copper link between switches carries several antennas and keeps alerting.
-fn fcs_ignored_device<'a>(cfg: &'a Config, ps: &crate::types::PortStats) -> Option<&'a str> {
+/// `previous` is kept while no MAC is learned at all (MAC aged out, table read failed, or the
+/// link just went down).
+fn fcs_ignored_device(
+    cfg: &Config,
+    ps: &crate::types::PortStats,
+    previous: Option<&str>,
+) -> Option<String> {
+    if ps.macs.is_empty() {
+        return previous.map(String::from);
+    }
     let mut found = ps
         .macs
         .iter()
         .filter_map(|m| cfg.fcs_ignore_devices.get(m.as_str()));
     match (found.next(), found.next()) {
-        (Some(name), None) => Some(name.as_str()),
+        (Some(name), None) => Some(name.clone()),
         _ => None,
     }
 }
@@ -951,6 +974,7 @@ mod tests {
             device_expectation: None,
             speed_grace_used: 0,
             speed_told: None,
+            fcs_ignored: None,
         };
         let evt = pick_event(
             &prev,
@@ -975,6 +999,7 @@ mod tests {
             device_expectation: None,
             speed_grace_used: 0,
             speed_told: None,
+            fcs_ignored: None,
         };
         let evt = pick_event(
             &prev,
@@ -999,6 +1024,7 @@ mod tests {
             device_expectation: None,
             speed_grace_used: 0,
             speed_told: None,
+            fcs_ignored: None,
         };
         let evt = pick_event(
             &prev,
@@ -1023,6 +1049,7 @@ mod tests {
             device_expectation: None,
             speed_grace_used: 0,
             speed_told: None,
+            fcs_ignored: None,
         };
         let evt = pick_event(&prev, true, 0, Duration::from_secs(900), t0());
         assert_eq!(evt, CycleEvent::None);
@@ -1042,6 +1069,7 @@ mod tests {
             device_expectation: None,
             speed_grace_used: 0,
             speed_told: None,
+            fcs_ignored: None,
         };
         let evt = pick_event(
             &prev,

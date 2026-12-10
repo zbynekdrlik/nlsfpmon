@@ -167,10 +167,17 @@ impl Config {
             }
         }
         cfg.expected_speeds.devices = devices;
-        cfg.fcs_ignore_devices = std::mem::take(&mut cfg.fcs_ignore_devices)
-            .into_iter()
-            .map(|(mac, name)| (mac.trim().to_ascii_uppercase(), name))
-            .collect();
+        let mut ignore = BTreeMap::new();
+        for (mac, name) in std::mem::take(&mut cfg.fcs_ignore_devices) {
+            let norm = mac.trim().to_ascii_uppercase();
+            if ignore.insert(norm.clone(), name).is_some() {
+                return Err(anyhow!(
+                    "config: fcs_ignore_devices: MAC {} listed twice",
+                    norm
+                ));
+            }
+        }
+        cfg.fcs_ignore_devices = ignore;
         if let Some(mesh) = cfg.mesh.as_mut() {
             mesh.url = mesh.url.trim().trim_end_matches('/').to_string();
             for n in &mut mesh.nodes {
@@ -204,6 +211,14 @@ impl Config {
         }
         if self.min_link_speed_mbps == 0 {
             return Err(anyhow!("config: min_link_speed_mbps must be > 0"));
+        }
+        for mac in self.fcs_ignore_devices.keys() {
+            if !is_mac(mac) {
+                return Err(anyhow!(
+                    "config: fcs_ignore_devices: '{}' is not a MAC address (use AA:BB:CC:DD:EE:FF)",
+                    mac
+                ));
+            }
         }
         for (mac, e) in &self.expected_speeds.devices {
             if !is_mac(mac) {
