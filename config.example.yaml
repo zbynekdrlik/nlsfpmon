@@ -21,6 +21,12 @@ expected_speeds:
     "00:1D:C1:89:F8:4A": { mbps: 100, name: dante-card }
   ports:
     - { switch: switch-1, port: sfp-sfpplus1, mbps: 10000, name: trunk }
+# No fcs_error_grew for a copper port where exactly one of these devices is learned (by MAC,
+# follows the device to any port). SFP ports are never ignored.
+fcs_ignore_devices:
+  "D4:0D:AB:03:6C:78": cudy-foh1
+  "D4:0D:AB:03:67:04": cudy-stage
+  "D4:0D:AB:03:6F:AC": cudy-foh2
 # Optional Cudy mesh backhaul check (omit the whole section to disable it).
 # role: root  -> OK when meshtype is "wired"
 # role: wired -> OK when meshtype is "wired", backhaul is "eth" and state is "connected"

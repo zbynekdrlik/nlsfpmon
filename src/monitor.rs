@@ -294,7 +294,8 @@ pub async fn run_cycle(
                 )
                 .await;
             } else if ps.fcs_known {
-                fires += process_fcs(&sw.name, &identity, &ps, state, webhook).await;
+                let ignored = fcs_ignored_device(cfg, &ps);
+                fires += process_fcs(&sw.name, &identity, &ps, ignored, state, webhook).await;
             }
             fires += process_speed(&sw.name, &identity, &ps, state, webhook, cfg).await;
         }
@@ -588,13 +589,24 @@ async fn process_fcs(
     key: &str,
     identity: &str,
     ps: &crate::types::PortStats,
+    ignored: Option<&str>,
     state: &mut State,
     webhook: &WebhookClient,
 ) -> usize {
     let mut fires = 0;
     let prev = state.get(key, &ps.name);
     let decision = evaluate(prev.fcs, ps.fcs_error);
-    if let Decision::Fire {
+    if let (
+        Decision::Fire {
+            prev: p,
+            new,
+            delta,
+        },
+        Some(device),
+    ) = (&decision, ignored)
+    {
+        tracing::info!(switch = %identity, port = %ps.name, device, prev_fcs = p, new_fcs = new, delta, "FCS errors grew on an FCS-ignored device's port; not alerted");
+    } else if let Decision::Fire {
         prev: p,
         new,
         delta,
@@ -624,6 +636,19 @@ async fn process_fcs(
     next.fcs = Some(ps.fcs_error);
     state.set(key, &ps.name, next);
     fires
+}
+
+/// The FCS-ignored device (#24) a copper port leads to: exactly one of the listed MACs is
+/// learned there. A copper link between switches carries several antennas and keeps alerting.
+fn fcs_ignored_device<'a>(cfg: &'a Config, ps: &crate::types::PortStats) -> Option<&'a str> {
+    let mut found = ps
+        .macs
+        .iter()
+        .filter_map(|m| cfg.fcs_ignore_devices.get(m.as_str()));
+    match (found.next(), found.next()) {
+        (Some(name), None) => Some(name.as_str()),
+        _ => None,
+    }
 }
 
 /// SFP port: link up/down, FCS growth, healthy-after-reconnect. Returns the number of posts.
@@ -745,7 +770,7 @@ async fn process_sfp_port(
     }
     state.set(key, &ps.name, next);
     if fcs_unchecked {
-        fires += process_fcs(key, &identity, ps, state, webhook).await;
+        fires += process_fcs(key, &identity, ps, None, state, webhook).await;
     }
     fires
 }

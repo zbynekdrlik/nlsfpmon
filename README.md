@@ -20,6 +20,11 @@ Monitors MikroTik switches (and optionally a Cudy mesh) and fires a webhook (n8n
   A device rule on the only MAC, or a learned MAC after a replug, uses that device's speed.
   Known limit: after a replug, a device seen only by an unlisted MAC (a VM) counts as a new
   device, so its speed decides.
+- `fcs_error_grew` is not sent for a copper port of a device in `fcs_ignore_devices` (MAC -> name,
+  the Cudy mesh antennas, whose links keep counting FCS errors). It follows the device to any
+  port: it applies where exactly one listed MAC is learned. A copper link between switches that
+  carries several listed devices still alerts; one carrying a single antenna is ignored too.
+  SFP ports are never ignored. The growth is logged at INFO.
 - `port_blocked` / `port_unblocked` — a bridge port on any configured switch moved into / out of
   an STP blocking role (`alternate-port` or `backup-port`). Roles come from
   `/interface/bridge/port/print` + `/interface/bridge/port/monitor numbers=<ids> once`; an inactive
