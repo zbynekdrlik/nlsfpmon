@@ -46,11 +46,22 @@ pub struct PortState {
     /// was learned yet (see `SPEED_MAC_GRACE_CYCLES`). Reset when the port goes down.
     pub speed_grace_used: u8,
     /// The owner knows this port as slow (alert delivered, or slow in the startup summary)
-    /// and has not been told yet that it runs at its expected speed again (`port_speed_ok`):
-    /// the expected Mbps at that time. Kept across an unplug, so a replug at full speed is
-    /// told too. "OK again" needs at least this rate, so a MAC that is missing or not the
-    /// device's (after a replug, a VM MAC) cannot lower the bar to the default.
-    pub speed_told: Option<u64>,
+    /// and has not been told yet that it runs at its expected speed again (`port_speed_ok`).
+    /// Kept across an unplug, so a replug at full speed is told too.
+    pub speed_told: Option<SpeedTold>,
+}
+
+/// What the owner was last told about a slow port (see `PortState::speed_told`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeedTold {
+    /// Expected speed in that alert (or the startup summary).
+    pub mbps: u64,
+    /// Device rule name in that alert.
+    pub device: Option<String>,
+    /// The expectation was sure: not "no MAC learned yet while device rules exist".
+    pub sure: bool,
+    /// Still the link-up of that alert (cleared when the port goes down).
+    pub same_link_up: bool,
 }
 
 /// A port polled right after link-up often has no learned MAC yet, so a device rule
@@ -406,6 +417,9 @@ async fn process_speed(
         .then(|| expectation.clone());
     if !ps.running {
         cur.speed_grace_used = 0;
+        if let Some(t) = cur.speed_told.as_mut() {
+            t.same_link_up = false;
+        }
     }
     let min_mbps = expectation.mbps;
     let rate_mbps = match ps.rate.as_deref() {
@@ -453,12 +467,32 @@ async fn process_speed(
             next_low: prev_low,
         };
     }
+    // "OK again" is judged against the speed the owner was told about while the current
+    // expectation cannot overrule it: no MAC learned yet (a 2.5G device back at 1G), or the
+    // same link-up as a sure alert (a second, unlisted MAC must not lower the bar). After a
+    // replug with a learned MAC, or once a sure rule replaces an unsure one, the current
+    // expectation counts (another device, a corrected startup summary).
+    let sure_now = !(ps.macs.is_empty()
+        && expectation.source != crate::speed::ExpectationSource::Device
+        && !cfg.expected_speeds.devices.is_empty());
+    let bar = cur.speed_told.as_ref().map(|t| {
+        if !sure_now || (t.sure && t.same_link_up) {
+            if t.mbps > min_mbps {
+                (t.mbps, t.device.clone())
+            } else {
+                (min_mbps, expectation.name.clone())
+            }
+        } else {
+            (min_mbps, expectation.name.clone())
+        }
+    });
     let recovered = !decision.fire
         && ps.running
-        && cur
-            .speed_told
-            .is_some_and(|told| rate_mbps.is_some_and(|r| r >= told.max(min_mbps)));
+        && bar
+            .as_ref()
+            .is_some_and(|(mbps, _)| rate_mbps.is_some_and(|r| r >= *mbps));
     let ok_event = recovered.then(|| {
+        let (bar_mbps, bar_device) = bar.clone().unwrap_or((min_mbps, None));
         let rate = ps.rate.clone().unwrap_or_default();
         Event {
             event: "port_speed_ok",
@@ -467,13 +501,13 @@ async fn process_speed(
             text: Some(crate::speed::ok_text(
                 identity,
                 &ps.name,
-                expectation.name.as_deref(),
+                bar_device.as_deref(),
                 &rate,
-                min_mbps,
+                bar_mbps,
             )),
             rate: Some(rate),
-            expected: Some(crate::speed::format_mbps(min_mbps)),
-            device: expectation.name.clone(),
+            expected: Some(crate::speed::format_mbps(bar_mbps)),
+            device: bar_device,
             timestamp: Utc::now().to_rfc3339(),
             ..Default::default()
         }
@@ -532,8 +566,14 @@ async fn process_speed(
         cur.speed_told = None;
     }
     cur.speed_low = decision.next_low;
-    if cur.speed_low == Some(true) {
-        cur.speed_told = Some(cur.speed_told.unwrap_or(0).max(min_mbps));
+    // A delivered slow alert (or the startup baseline) is the last thing the owner was told.
+    if cur.speed_low == Some(true) && (decision.fire || cur.speed_told.is_none()) {
+        cur.speed_told = Some(SpeedTold {
+            mbps: min_mbps,
+            device: expectation.name.clone(),
+            sure: sure_now,
+            same_link_up: true,
+        });
     }
     state.set(key, &ps.name, cur);
     fired
