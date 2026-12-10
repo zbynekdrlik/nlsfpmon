@@ -1820,3 +1820,74 @@ async fn copper_uplink_carrying_several_antennas_still_alerts() {
         .count();
     assert_eq!(n, 1);
 }
+
+#[tokio::test]
+async fn antenna_port_stays_quiet_while_its_mac_is_briefly_unlearned() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let url = format!("{}/wh", server.uri());
+    let mut cfg = cfg(url.clone());
+    cfg.fcs_ignore_devices
+        .insert("D4:0D:AB:03:6C:78".into(), "cudy-foh1".into());
+    let webhook = WebhookClient::new(url).unwrap();
+    let ant = ["D4:0D:AB:03:6C:78"];
+    let mut down = fcs_port("ether7", 30, &[]);
+    down.running = false;
+    let source = Arc::new(MockSource::new(
+        "router",
+        vec![
+            vec![fcs_port("ether7", 10, &ant)],
+            vec![fcs_port("ether7", 20, &[])], // MAC aged out / table read failed: still quiet
+            vec![down],                        // link down: forgets the antenna
+            vec![fcs_port("ether7", 40, &[])], // something else, no MAC: alerts
+        ],
+    ));
+    let clock = MockClock::new(Instant::now());
+    let mut state = State::new();
+    for _ in 0..4 {
+        run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
+    }
+    let deltas: Vec<u64> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).unwrap())
+        .filter(|v| v["event"] == "fcs_error_grew")
+        .map(|v| v["delta"].as_u64().unwrap())
+        .collect();
+    assert_eq!(deltas, [10]);
+}
+
+fn load_yaml(body: &str) -> anyhow::Result<Config> {
+    let dir = std::env::temp_dir().join(format!(
+        "nlsfpmon-fcsv-{}-{}",
+        std::process::id(),
+        body.len()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("c.yaml");
+    std::fs::write(
+        &p,
+        format!("webhook_url: http://x/wh\n{}switches:\n  - {{ name: r, host: h, username: u, password: p }}\n", body),
+    )
+    .unwrap();
+    Config::load(&p)
+}
+
+#[test]
+fn fcs_ignore_rejects_a_key_that_is_not_a_mac() {
+    let e = load_yaml("fcs_ignore_devices:\n  \"D4-0D-AB-03-6C-78\": cudy\n").unwrap_err();
+    assert!(format!("{:#}", e).contains("fcs_ignore_devices"), "{:#}", e);
+}
+
+#[test]
+fn fcs_ignore_rejects_a_mac_listed_twice() {
+    let e =
+        load_yaml("fcs_ignore_devices:\n  \"D4:0D:AB:03:6C:78\": a\n  \"d4:0d:ab:03:6c:78\": b\n")
+            .unwrap_err();
+    assert!(format!("{:#}", e).contains("twice"), "{:#}", e);
+}
