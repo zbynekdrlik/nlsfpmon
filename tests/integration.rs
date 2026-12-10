@@ -1677,3 +1677,20 @@ async fn ok_after_a_replug_without_mac_names_the_alerted_device_and_speed() {
         "✅ Link speed OK again — sw / ether4 (stream-snv): 2.5Gbps, expected 2.5Gbps"
     );
 }
+
+#[tokio::test]
+async fn device_rule_taking_over_in_the_same_link_up_lowers_the_bar() {
+    let other = ["BB:BB:BB:BB:BB:01"];
+    let d = ["AA:AA:AA:AA:AA:10"];
+    let posts = speed_posts(
+        cfg_with_expectations,
+        vec![
+            vec![dev("ether5", true, Some("1Gbps"), &other)],
+            vec![dev("ether5", true, Some("100Mbps"), &other)], // slow alert vs 1G
+            vec![dev("ether5", true, Some("100Mbps"), &d)],     // dante-card 100M rule: OK
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(names(&posts), ["port_speed_low", "port_speed_ok"]);
+}
