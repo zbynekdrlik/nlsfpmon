@@ -476,7 +476,9 @@ async fn process_speed(
         && expectation.source != crate::speed::ExpectationSource::Device
         && !cfg.expected_speeds.devices.is_empty());
     let bar = cur.speed_told.as_ref().map(|t| {
-        if !sure_now || (t.sure && t.same_link_up) {
+        // A device rule on the only MAC overrules even a sure alert of the same link-up.
+        let device_now = expectation.source == crate::speed::ExpectationSource::Device;
+        if !sure_now || (t.sure && t.same_link_up && !device_now) {
             if t.mbps > min_mbps {
                 (t.mbps, t.device.clone())
             } else {
