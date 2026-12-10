@@ -133,7 +133,7 @@ Single async binary built on `tokio`. One main loop ticks every 60 seconds. For 
 ### Config YAML
 
 ```yaml
-webhook_url: "https://n8n-wh.newlevel.media/webhook/6fbb57fd-7347-4e35-8f18-d3648b5e3275"
+webhook_url: "https://n8n.example.com/webhook/REPLACE_ME"
 poll_interval_secs: 60
 sfp_name_prefix: "sfp"
 switches:
