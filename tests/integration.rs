@@ -1605,3 +1605,75 @@ async fn device_back_at_full_speed_without_a_learned_mac_is_reported_ok() {
     .await;
     assert_eq!(names(&posts), ["port_speed_low", "port_speed_ok"]);
 }
+
+#[tokio::test]
+async fn slower_device_after_a_replug_is_reported_ok_at_its_own_speed() {
+    let m = ["AA:AA:AA:AA:AA:25"];
+    let other = ["BB:BB:BB:BB:BB:01"];
+    let posts = speed_posts(
+        cfg_with_expectations,
+        vec![
+            vec![dev("ether4", true, Some("2.5Gbps"), &m)],
+            vec![dev("ether4", true, Some("1Gbps"), &m)], // slow alert, expected 2.5G
+            vec![dev("ether4", false, None, &[])],
+            vec![dev("ether4", true, Some("1Gbps"), &other)], // another 1G device: OK at 1G
+            vec![dev("ether4", true, Some("100Mbps"), &other)], // slow alert, expected 1G
+            vec![dev("ether4", true, Some("1Gbps"), &other)], // OK again
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(
+        names(&posts),
+        [
+            "port_speed_low",
+            "port_speed_ok",
+            "port_speed_low",
+            "port_speed_ok"
+        ]
+    );
+    assert_eq!(
+        posts[1].1,
+        "✅ Link speed OK again — sw / ether4: 1Gbps, expected 1Gbps"
+    );
+}
+
+#[tokio::test]
+async fn startup_slow_without_mac_is_corrected_when_the_device_rule_applies() {
+    let d = ["AA:AA:AA:AA:AA:10"];
+    let posts = speed_posts(
+        cfg_with_expectations,
+        vec![
+            vec![dev("ether5", true, Some("100Mbps"), &[])], // summary: slow vs 1G default
+            vec![dev("ether5", true, Some("100Mbps"), &d)],  // dante-card 100M rule: OK
+            vec![dev("ether5", true, Some("10Mbps"), &d)],   // slow alert, expected 100M
+            vec![dev("ether5", true, Some("100Mbps"), &d)],  // OK again
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(
+        names(&posts),
+        ["port_speed_ok", "port_speed_low", "port_speed_ok"]
+    );
+}
+
+#[tokio::test]
+async fn ok_after_a_replug_without_mac_names_the_alerted_device_and_speed() {
+    let m = ["AA:AA:AA:AA:AA:25"];
+    let posts = speed_posts(
+        cfg_with_expectations,
+        vec![
+            vec![dev("ether4", true, Some("2.5Gbps"), &m)],
+            vec![dev("ether4", true, Some("1Gbps"), &m)], // slow alert
+            vec![dev("ether4", false, None, &[])],
+            vec![dev("ether4", true, Some("2.5Gbps"), &[])], // OK, no MAC yet
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(
+        posts.last().unwrap().1,
+        "✅ Link speed OK again — sw / ether4 (stream-snv): 2.5Gbps, expected 2.5Gbps"
+    );
+}
