@@ -1207,3 +1207,53 @@ async fn return_of_another_switch_does_not_delay_an_undelivered_alert() {
     );
     assert_eq!(r.names().await, ["switch_unreachable b_id"]);
 }
+
+#[tokio::test]
+async fn worse_slow_link_is_told_when_speed_ok_could_not_be_posted() {
+    let mut r = Rig::new(&["foh1", "stage"]).await;
+    r.cycle().await;
+    let rate = |r: &Rig, rate: &str| {
+        r.set("stage", |d| d.ports[1] = port("ether1", 0, true, rate));
+    };
+    rate(&r, "100Mbps");
+    r.cycle().await;
+    rate(&r, "1Gbps");
+    r.answer(&[503, 503]);
+    for _ in 0..2 {
+        assert_eq!(r.names().await, ["port_speed_ok stage_id"]);
+    }
+    rate(&r, "10Mbps");
+    assert_eq!(r.names().await, ["port_speed_low stage_id"]);
+}
+
+#[tokio::test]
+async fn one_failed_stp_or_rate_read_does_not_restart_the_hour() {
+    let mut r = Rig::new(&["foh1", "stage"]).await;
+    r.cycle().await;
+    for n in 0..6 {
+        r.set("stage", |d| {
+            d.role = ["alternate-port", "root-port"][n % 2];
+            d.ports[1].rate = Some(["100Mbps", "1Gbps"][n % 2].into());
+        });
+        assert_eq!(r.cycle().await.len(), 2);
+    }
+    r.set("stage", |d| {
+        d.role = "alternate-port";
+        d.ports[1].rate = Some("100Mbps".into());
+    });
+    let mut posts = vec![];
+    for n in 1..=100 {
+        r.set("stage", |d| {
+            d.stp_ok = n != 45;
+            d.rates_ok = n != 40;
+        });
+        posts.extend(r.names().await.into_iter().map(|e| (n, e)));
+    }
+    assert_eq!(
+        posts,
+        [
+            (61, "port_blocked stage_id".to_string()),
+            (61, "port_speed_low stage_id".to_string())
+        ]
+    );
+}

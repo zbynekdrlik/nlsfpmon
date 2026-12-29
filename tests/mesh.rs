@@ -798,3 +798,17 @@ async fn lasting_fault_with_a_changing_band_is_told_after_an_hour() {
     assert_eq!(p.len(), before + 1, "{:?}", events(&p));
     assert_eq!(p[before]["event"], "mesh_fault");
 }
+
+#[tokio::test]
+async fn one_failed_mesh_read_does_not_restart_the_hour() {
+    let bad = || json(sample_with(|v| stage_on_wlan(v)));
+    let mut answers = vec![good()];
+    for _ in 0..3 {
+        answers.extend([bad(), good()]);
+    }
+    answers.extend((0..5).map(|_| bad()));
+    answers.push(boom());
+    answers.extend((0..7).map(|_| bad()));
+    let p = posts(answers, 2, vec![]).await;
+    assert_eq!(p.len(), 7, "{:?}", events(&p));
+}
