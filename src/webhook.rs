@@ -1,3 +1,4 @@
+use crate::repeat_limit::{RepeatLimit, Verdict};
 use crate::types::Event;
 use anyhow::{anyhow, Context, Result};
 use std::collections::HashMap;
@@ -21,6 +22,9 @@ pub struct WebhookClient {
     lost: Mutex<Duration>,
     /// Undelivered events (see `key`) → when last logged.
     undelivered: Mutex<HashMap<String, Instant>>,
+    repeats: Mutex<RepeatLimit>,
+    /// Start of this poll cycle by the monitor's clock.
+    now: Mutex<Instant>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -60,16 +64,36 @@ impl WebhookClient {
             budget,
             lost: Mutex::default(),
             undelivered: Mutex::default(),
+            repeats: Mutex::default(),
+            now: Mutex::new(Instant::now()),
         })
     }
 
     /// A new poll cycle starts: failed posts may cost time again.
-    pub fn begin_cycle(&self) {
+    pub fn begin_cycle(&self, now: Instant) {
         *lock(&self.lost) = Duration::ZERO;
+        *lock(&self.now) = now;
     }
 
-    /// Drop an undelivered event that is no longer wanted (e.g. the port became ignored).
+    /// Post the held-back states that have lasted (see `repeat_limit`). A failed one is
+    /// retried next cycle. Returns the number of delivered events.
+    pub async fn post_held(&self) -> usize {
+        let now = *lock(&self.now);
+        let due = lock(&self.repeats).due(now);
+        let mut delivered = 0;
+        for event in due {
+            if self.send_logged(&event).await.is_ok() {
+                lock(&self.repeats).delivered(&event);
+                delivered += 1;
+            }
+        }
+        delivered
+    }
+
+    /// Drop an undelivered or held-back event that is no longer wanted (e.g. the port became
+    /// ignored, or the slow link is gone).
     pub fn forget(&self, event: &Event) {
+        lock(&self.repeats).forget_held(event);
         lock(&self.undelivered).remove(&key(event));
     }
 
@@ -82,7 +106,30 @@ impl WebhookClient {
 
     /// `Ok` only on 2xx. On any error the caller must NOT commit its state, so the alert is
     /// retried. Failures are logged here (once per alert, then hourly).
+    /// Also `Ok` when the alert was told often enough and is held back (see `repeat_limit`).
     pub async fn post(&self, event: &Event) -> Result<()> {
+        let now = *lock(&self.now);
+        let verdict = lock(&self.repeats).check(event, now);
+        let Verdict::Send(note) = verdict else {
+            lock(&self.undelivered).remove(&key(event));
+            tracing::info!(event = %event.event, switch = ?event.switch, port = ?event.port, node = ?event.node, text = ?event.text, "told often enough; held back");
+            return Ok(());
+        };
+        let result = match note {
+            Some(note) => {
+                let mut event = event.clone();
+                event.note = Some(note);
+                self.send_logged(&event).await
+            }
+            None => self.send_logged(event).await,
+        };
+        if result.is_ok() {
+            lock(&self.repeats).delivered(event);
+        }
+        result
+    }
+
+    async fn send_logged(&self, event: &Event) -> Result<()> {
         let started = Instant::now();
         let result = if *lock(&self.lost) >= self.budget {
             Err(anyhow!("webhook not answering; skipped until next cycle"))
@@ -212,7 +259,7 @@ mod tests {
         }
         assert!(started.elapsed() < ms(1500), "{:?}", started.elapsed());
         // The next cycle tries again.
-        client.begin_cycle();
+        client.begin_cycle(Instant::now());
         let started = std::time::Instant::now();
         assert!(client.post(&sample_event()).await.is_err());
         assert!(started.elapsed() >= ms(90), "{:?}", started.elapsed());

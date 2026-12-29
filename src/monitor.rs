@@ -43,7 +43,8 @@ pub struct PortState {
     /// expectation does not flap to the default. Cleared when the port goes down.
     pub device_expectation: Option<crate::speed::Expectation>,
     /// Cycles a slow-link alert was deferred during the current link-up because no MAC
-    /// was learned yet (see `SPEED_MAC_GRACE_CYCLES`). Reset when the port goes down.
+    /// was learned yet (see `SPEED_MAC_GRACE_CYCLES`). Reset when the port goes down or runs
+    /// at its expected speed.
     pub speed_grace_used: u8,
     /// The owner knows this port as slow (alert delivered, or slow in the startup summary)
     /// and has not been told yet that it runs at its expected speed again (`port_speed_ok`).
@@ -68,9 +69,11 @@ pub struct SpeedTold {
 }
 
 /// A port polled right after link-up often has no learned MAC yet, so a device rule
-/// (e.g. an allowed 100M device) cannot apply. Defer a slow-link alert this many cycles
-/// while the port has no MAC; a device that never shows a MAC still alerts afterwards.
-const SPEED_MAC_GRACE_CYCLES: u8 = 2;
+/// (e.g. an allowed 100M device) cannot apply, and a PC that sleeps or boots keeps its link at
+/// 10Mbps without sending anything (seen live for up to 3 polls, #26). Defer a slow-link alert
+/// this many cycles while the port has no MAC; a device that never shows one still alerts
+/// afterwards.
+const SPEED_MAC_GRACE_CYCLES: u8 = 5;
 
 /// What we saw on one switch during one cycle. Used by monitor::run to build the startup summary.
 #[derive(Debug, Clone)]
@@ -208,7 +211,7 @@ pub async fn run_cycle(
     webhook: &WebhookClient,
     clock: &dyn Clock,
 ) -> CycleResult {
-    webhook.begin_cycle();
+    webhook.begin_cycle(clock.now());
     // An undelivered summary goes out before newer alerts.
     crate::startup::send_summary(&mut state.unsent_summary, webhook).await;
     let mut fires = 0;
@@ -221,7 +224,12 @@ pub async fn run_cycle(
         {
             Ok(id) => (id.clone(), Some(id)),
             Err(e) => {
-                tracing::warn!(switch = %sw.name, error = %safe_error(&format!("{:#}", e), &sw.password), "identity fetch failed; using the last known name");
+                let error = safe_error(&format!("{:#}", e), &sw.password);
+                if state.health.is_out(&sw.name) {
+                    tracing::debug!(switch = %sw.name, error = %error, "identity fetch still failing");
+                } else {
+                    tracing::warn!(switch = %sw.name, error = %error, "identity fetch failed; using the last known name");
+                }
                 (state.health.name(&sw.name), None)
             }
         };
@@ -245,7 +253,11 @@ pub async fn run_cycle(
             Ok(p) => p,
             Err(e) => {
                 let error = safe_error(&format!("{:#}", e), &sw.password);
-                tracing::warn!(switch = %identity, error = %error, "poll failed, skipping switch this cycle");
+                if state.health.is_out(&sw.name) {
+                    tracing::debug!(switch = %identity, error = %error, "poll still failing");
+                } else {
+                    tracing::warn!(switch = %identity, error = %error, "poll failed, skipping switch this cycle");
+                }
                 observations.push(SwitchObservation {
                     config_name: sw.name.clone(),
                     display_name: identity.clone(),
@@ -313,6 +325,7 @@ pub async fn run_cycle(
         .health
         .report(cfg, &observations, startup, webhook, clock.now())
         .await;
+    fires += webhook.post_held().await;
     state.cycles_completed += 1;
     CycleResult {
         fires,
@@ -424,7 +437,14 @@ async fn process_speed(
     cur.device_expectation = (ps.running
         && expectation.source == crate::speed::ExpectationSource::Device)
         .then(|| expectation.clone());
+    let slow_event = || Event {
+        event: "port_speed_low",
+        switch: Some(identity.to_string()),
+        port: Some(ps.name.clone()),
+        ..Default::default()
+    };
     if !ps.running {
+        webhook.forget(&slow_event());
         cur.speed_grace_used = 0;
         if let Some(t) = cur.speed_told.as_mut() {
             t.same_link_up = false;
@@ -458,9 +478,9 @@ async fn process_speed(
     let mut decision = crate::speed::decide_speed(prev_low, ps.running, rate_mbps, min_mbps);
     if decision.fire
         && ps.macs.is_empty()
-        && expectation.source != crate::speed::ExpectationSource::Device
         && !cfg.expected_speeds.devices.is_empty()
         && cur.speed_grace_used < SPEED_MAC_GRACE_CYCLES
+        && !webhook.is_retry(&slow_event())
     {
         cur.speed_grace_used += 1;
         tracing::info!(
@@ -475,6 +495,9 @@ async fn process_speed(
             fire: false,
             next_low: prev_low,
         };
+    }
+    if rate_mbps.is_some_and(|r| r >= min_mbps) {
+        cur.speed_grace_used = 0;
     }
     // "OK again" is judged against the speed the owner was told about while the current
     // expectation cannot overrule it: no MAC learned yet (a 2.5G device back at 1G), or the

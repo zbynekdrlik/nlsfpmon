@@ -59,6 +59,9 @@ pub struct Event {
     pub device: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Remark shown under the message, e.g. that it is the last one (#26).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// STP role of a bridge port (`port_blocked` / `port_unblocked`), e.g. `alternate-port`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,

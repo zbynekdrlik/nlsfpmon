@@ -834,11 +834,11 @@ async fn flapping_switch_goes_quiet_but_a_lasting_outage_is_still_told() {
     let mut r = Rig::new(&["foh1", "stage"]).await;
     r.cycle().await;
     let mut told = 0;
-    for n in 0..24 * 60 {
+    for n in 0..12 * 60 {
         r.set("stage", |d| d.up = n % 20 < 10);
         told += r.cycle().await.len();
     }
-    assert!((4..=8).contains(&told), "{} messages in a day", told);
+    assert!((4..=8).contains(&told), "{} messages in 12 hours", told);
     r.set("stage", |d| d.up = true);
     run_for(&mut r, 5).await;
     r.set("stage", |d| d.up = false);

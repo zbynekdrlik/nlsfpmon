@@ -83,6 +83,7 @@ pub async fn run_mesh_check_within(
                     event: "mesh_unreachable",
                     error: Some(err.clone()),
                     text: Some(unreachable_text(client.url(), &err)),
+                    note: state.reachability.note(),
                     timestamp: checked_at.clone(),
                     ..Default::default()
                 };

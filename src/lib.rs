@@ -5,6 +5,7 @@ pub mod mesh_monitor;
 pub mod mikrotik;
 pub mod monitor;
 pub mod reachability;
+pub mod repeat_limit;
 pub mod speed;
 pub mod startup;
 pub mod stp;
