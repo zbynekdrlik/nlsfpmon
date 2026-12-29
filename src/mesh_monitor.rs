@@ -77,6 +77,9 @@ pub async fn run_mesh_check_within(
     let outcome = state.reachability.observe(fetched.is_ok(), startup, now);
     let check = match fetched {
         Err(e) => {
+            if !state.reachability.is_outage() {
+                webhook.skip_check(Some("mesh"), None);
+            }
             let err = safe_error(&format!("{:#}", e), &cfg.password);
             tracing::info!(checked_at = %checked_at, url = %client.url(), status = "unreachable", error = %err, "mesh check");
             if outcome == Outcome::Alert {

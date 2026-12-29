@@ -101,9 +101,9 @@ impl WebhookClient {
         c.now = now;
     }
 
-    /// One failed poll of this switch: it could not ask in this check (see `repeat_limit`).
-    pub fn skip_check(&self, switch: &str) {
-        lock(&self.repeats).skip_check(switch);
+    /// One failed read: its states could not be asked for in this check (see `repeat_limit`).
+    pub fn skip_check(&self, area: Option<&str>, switch: Option<&str>) {
+        lock(&self.repeats).skip_check(area, switch);
     }
 
     /// A new mesh check starts.

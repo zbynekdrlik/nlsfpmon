@@ -169,14 +169,12 @@ impl RepeatLimit {
         }
     }
 
-    /// One failed poll of this switch (config name) says nothing: its waiting states go on.
-    pub fn skip_check(&mut self, switch: &str) {
+    /// One failed read says nothing about the states it covers (`area`, or everything, of the
+    /// switch with this config name; no switch = the mesh): they go on waiting.
+    pub fn skip_check(&mut self, area: Option<&str>, switch: Option<&str>) {
         for (topic, t) in &mut self.topics {
-            if let Some(w) = t
-                .waiting
-                .as_mut()
-                .filter(|_| topic.1.as_deref() == Some(switch))
-            {
+            let covered = topic.1.as_deref() == switch && area.is_none_or(|a| a == topic.0);
+            if let Some(w) = t.waiting.as_mut().filter(|_| covered) {
                 w.check += 1;
             }
         }

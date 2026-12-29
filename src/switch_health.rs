@@ -125,6 +125,21 @@ impl SwitchHealth {
         self.poll.get(config_name).is_some_and(|t| t.is_outage())
     }
 
+    /// The STP roles / link speeds are already known to be unreadable.
+    pub fn is_blind_to_stp(&self, config_name: &str) -> bool {
+        self.is_blind(&STP, config_name)
+    }
+
+    pub fn is_blind_to_rates(&self, config_name: &str) -> bool {
+        self.is_blind(&RATE, config_name)
+    }
+
+    fn is_blind(&self, read: &Read, config_name: &str) -> bool {
+        self.reads
+            .get(&(read.unreachable, config_name.to_string()))
+            .is_some_and(|t| t.is_outage())
+    }
+
     /// Last known RouterOS identity, else the config name.
     pub fn name(&self, config_name: &str) -> String {
         self.identities

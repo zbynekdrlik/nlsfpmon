@@ -79,7 +79,7 @@ stays silent.
 All other alerts share one limit (`src/repeat_limit.rs`), counted per thing (link, FCS, speed, STP
 role of a port; a mesh node): the same message is told 3 times (another rate, device or mesh fault
 is another message; the WiFi band is not). After that a repeat of what was last told is dropped, and a changed state is told
-when it was true on every check for an hour (one failed poll does not count), or once a day for something that keeps changing. A day
+when it was true on every check for an hour (one failed read does not count), or once a day for something that keeps changing. A day
 without any alert about that thing starts afresh. The counters are in memory, so a restart of the
 monitor starts afresh too. The optional field `note` says that a message is the last one for now, or
 how many were held back; the log has them all (`told often enough`).
