@@ -757,3 +757,213 @@ async fn switch_flapping_in_and_out_of_a_duplicate_group_does_not_flood() {
     }
     assert!((1..=12).contains(&told), "{} messages in 3 hours", told);
 }
+
+// ---- #26: a lasting problem is told 3 times, then only a lasting change ----
+
+/// Run `cycles` one-minute cycles; every post as `(cycle, "event switch")`.
+async fn run_for(r: &mut Rig, cycles: u32) -> Vec<(u32, String)> {
+    let mut out = vec![];
+    for n in 1..=cycles {
+        out.extend(r.names().await.into_iter().map(|e| (n, e)));
+    }
+    out
+}
+
+fn minutes(posts: &[(u32, String)]) -> Vec<u32> {
+    posts.iter().map(|(n, _)| *n).collect()
+}
+
+#[tokio::test]
+async fn switch_that_stays_away_is_told_three_times_and_its_return_once() {
+    let mut r = Rig::new(&["foh1", "stage"]).await;
+    r.cycle().await;
+    r.set("stage", |d| d.up = false);
+    let mut posts = vec![];
+    for n in 1..=3 * 24 * 60 {
+        posts.extend(r.cycle().await.into_iter().map(|p| (n, p)));
+    }
+    let at: Vec<u32> = posts.iter().map(|(n, _)| *n).collect();
+    assert_eq!(at, [2, 62, 122]);
+    assert!(posts[1].1["note"].is_null());
+    let note = posts[2].1["note"].as_str().unwrap();
+    assert!(note.contains("Last message"), "{}", note);
+    r.set("stage", |d| d.up = true);
+    assert_eq!(
+        run_for(&mut r, 100).await,
+        [(2, "switch_reachable stage_id".to_string())]
+    );
+    // The next outage is a new one.
+    r.set("stage", |d| d.up = false);
+    assert_eq!(minutes(&run_for(&mut r, 600).await), [2, 62, 122]);
+}
+
+#[tokio::test]
+async fn switch_missing_at_startup_is_told_twice_more_after_the_summary() {
+    let mut r = Rig::new(&["foh1", "stage"]).await;
+    r.set("stage", |d| d.up = false);
+    r.cycle().await;
+    assert_eq!(minutes(&run_for(&mut r, 24 * 60).await), [60, 120]);
+}
+
+#[tokio::test]
+async fn switch_that_did_not_start_with_the_others_is_told_again() {
+    let mut r = Rig::new(&["router", "foh1", "stage", "away"]).await;
+    r.cycle().await;
+    r.set("away", |d| d.up = false);
+    run_for(&mut r, 24 * 60).await;
+    // Power off overnight, all told 3 times; in the morning `stage` does not start.
+    r.set("foh1", |d| d.up = false);
+    r.set("stage", |d| d.up = false);
+    run_for(&mut r, 12 * 60).await;
+    r.set("foh1", |d| d.up = true);
+    let posts = run_for(&mut r, 24 * 60).await;
+    assert_eq!(
+        posts,
+        [
+            (2, "switch_reachable foh1_id".to_string()),
+            (17, "switch_unreachable stage_id".to_string()),
+            (77, "switch_unreachable stage_id".to_string()),
+            (137, "switch_unreachable stage_id".to_string()),
+        ],
+        "`away` has been missing for longer and stays silent"
+    );
+}
+
+#[tokio::test]
+async fn flapping_switch_goes_quiet_but_a_lasting_outage_is_still_told() {
+    let mut r = Rig::new(&["foh1", "stage"]).await;
+    r.cycle().await;
+    let mut told = 0;
+    for n in 0..24 * 60 {
+        r.set("stage", |d| d.up = n % 20 < 10);
+        told += r.cycle().await.len();
+    }
+    assert!((4..=8).contains(&told), "{} messages in a day", told);
+    r.set("stage", |d| d.up = true);
+    run_for(&mut r, 5).await;
+    r.set("stage", |d| d.up = false);
+    let posts = run_for(&mut r, 300).await;
+    assert_eq!(posts.len(), 3, "{:?}", posts);
+    assert!((60..=62).contains(&posts[0].0), "{:?}", posts);
+}
+
+#[tokio::test]
+async fn fcs_errors_growing_all_day_are_told_three_times() {
+    let mut r = Rig::new(&["foh1", "stage"]).await;
+    r.cycle().await;
+    let mut posts = vec![];
+    for _ in 0..24 * 60 {
+        r.set("stage", |d| d.ports[1].fcs_error += 5);
+        posts.extend(r.cycle().await);
+    }
+    assert_eq!(names(&posts), ["fcs_error_grew stage_id"; 3]);
+    assert!(posts[2]["note"].as_str().unwrap().contains("Last message"));
+    // Clean for a day, then it starts again: news.
+    run_for(&mut r, 24 * 60 + 1).await;
+    r.set("stage", |d| d.ports[1].fcs_error += 5);
+    assert_eq!(r.names().await, ["fcs_error_grew stage_id"]);
+}
+
+#[tokio::test]
+async fn flapping_link_goes_quiet_and_the_final_state_is_told() {
+    let mut r = Rig::new(&["foh1", "stage"]).await;
+    r.cycle().await;
+    let mut told = vec![];
+    for n in 0..181 {
+        let up = n % 2 == 1;
+        r.set("stage", |d| {
+            d.ports[0] = port("sfp1", 0, up, "10Gbps");
+        });
+        told.extend(r.cycle().await);
+    }
+    let kinds = names(&told);
+    assert_eq!(kinds.len(), 6, "3x down, 3x up: {:?}", kinds);
+    assert_eq!(kinds[5], "port_connected stage_id");
+    // It ended down and stays down: told once, an hour later.
+    let mut posts = vec![];
+    for n in 1..=600 {
+        posts.extend(r.cycle().await.into_iter().map(|p| (n, p)));
+    }
+    assert_eq!(posts.len(), 1, "{:?}", posts);
+    assert_eq!(posts[0].0, 60);
+    assert_eq!(posts[0].1["event"], "port_disconnected");
+    assert!(posts[0].1["note"].as_str().unwrap().contains("held back"));
+}
+
+#[tokio::test]
+async fn held_state_is_retried_until_delivered() {
+    let mut r = Rig::new(&["foh1", "stage"]).await;
+    r.cycle().await;
+    for n in 0..7 {
+        r.set("stage", |d| {
+            d.ports[0] = port("sfp1", 0, n % 2 == 1, "10Gbps")
+        });
+        r.cycle().await;
+    }
+    r.answer(&[]);
+    assert!(run_for(&mut r, 59).await.is_empty());
+    r.answer(&[503, 503]);
+    let posts = run_for(&mut r, 10).await;
+    assert_eq!(minutes(&posts), [1, 2, 3], "{:?}", posts);
+}
+
+#[tokio::test]
+async fn slow_link_repeated_after_every_replug_is_told_three_times() {
+    let mut r = Rig::new(&["foh1", "stage"]).await;
+    r.cycle().await;
+    let mut posts = vec![];
+    for n in 0..200 {
+        r.set("stage", |d| {
+            d.ports[1] = port("ether1", 0, n % 5 != 0, "100Mbps");
+            d.ports[1].macs = vec!["AA:AA:AA:AA:AA:01".into()];
+        });
+        posts.extend(r.cycle().await);
+    }
+    assert_eq!(names(&posts), ["port_speed_low stage_id"; 3]);
+    // Another speed is news, and so is the end.
+    r.set("stage", |d| d.ports[1].rate = Some("10Mbps".into()));
+    run_for(&mut r, 2).await;
+    r.set("stage", |d| d.ports[1].rate = Some("1Gbps".into()));
+    assert_eq!(r.names().await, ["port_speed_ok stage_id"]);
+}
+
+#[tokio::test]
+async fn held_slow_link_is_dropped_when_the_device_is_unplugged() {
+    let mut r = Rig::new(&["foh1", "stage"]).await;
+    r.cycle().await;
+    for n in 0..7 {
+        let rate = if n % 2 == 0 { "100Mbps" } else { "1Gbps" };
+        r.set("stage", |d| d.ports[1].rate = Some(rate.into()));
+        r.cycle().await;
+    }
+    r.set("stage", |d| d.ports[1] = port("ether1", 0, false, ""));
+    assert!(run_for(&mut r, 200).await.is_empty());
+}
+
+#[tokio::test]
+async fn booting_pc_with_a_standby_link_is_not_a_slow_link() {
+    let mut r = Rig::new(&["foh1", "stage"]).await;
+    r.cfg.expected_speeds = serde_yaml::from_str(
+        "devices: { \"AA:AA:AA:AA:AA:25\": { mbps: 2500, name: ableton-foh } }",
+    )
+    .unwrap();
+    let pc = |rate: &str, mac: bool| {
+        let mut p = port("ether1", 0, true, rate);
+        if mac {
+            p.macs = vec!["AA:AA:AA:AA:AA:25".into()];
+        }
+        p
+    };
+    r.set("stage", |d| d.ports[1] = pc("2.5Gbps", true));
+    r.cycle().await;
+    for _ in 0..3 {
+        // Seen live: 10Mbps without any traffic for up to 3 polls, no link-down in between.
+        r.set("stage", |d| d.ports[1] = pc("10Mbps", false));
+        assert!(run_for(&mut r, 4).await.is_empty());
+        r.set("stage", |d| d.ports[1] = pc("2.5Gbps", true));
+        assert!(run_for(&mut r, 5).await.is_empty());
+    }
+    // The device is awake and slow: told at once.
+    r.set("stage", |d| d.ports[1] = pc("10Mbps", true));
+    assert_eq!(r.names().await, ["port_speed_low stage_id"]);
+}
