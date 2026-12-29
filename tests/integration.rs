@@ -1031,11 +1031,14 @@ async fn slow_link_without_any_mac_still_fires_after_grace() {
             vec![dev("ether3", true, Some("100Mbps"), &[])],
             vec![dev("ether3", true, Some("100Mbps"), &[])],
             vec![dev("ether3", true, Some("100Mbps"), &[])],
+            vec![dev("ether3", true, Some("100Mbps"), &[])],
+            vec![dev("ether3", true, Some("100Mbps"), &[])],
+            vec![dev("ether3", true, Some("100Mbps"), &[])],
         ],
     ));
     let clock = MockClock::new(Instant::now());
     let mut state = State::new();
-    for _ in 0..5 {
+    for _ in 0..8 {
         run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
     }
     server.verify().await;
@@ -1145,6 +1148,9 @@ async fn mac_grace_resets_after_link_down() {
             vec![dev("ether3", false, None, &[])],
             vec![dev("ether3", true, Some("100Mbps"), &[])], // deferred 1
             vec![dev("ether3", true, Some("100Mbps"), &[])], // deferred 2
+            vec![dev("ether3", true, Some("100Mbps"), &[])], // deferred 3
+            vec![dev("ether3", true, Some("100Mbps"), &[])], // deferred 4
+            vec![dev("ether3", true, Some("100Mbps"), &[])], // deferred 5
             vec![dev("ether3", true, Some("100Mbps"), &[])], // fires (grace used up)
             vec![dev("ether3", false, None, &[])],           // unplugged: grace resets
             vec![dev("ether3", true, Some("100Mbps"), &[])], // allowed device, MAC not yet learned
@@ -1153,7 +1159,7 @@ async fn mac_grace_resets_after_link_down() {
     ));
     let clock = MockClock::new(Instant::now());
     let mut state = State::new();
-    for _ in 0..7 {
+    for _ in 0..10 {
         run_cycle(&cfg, &mut state, source.clone(), &webhook, &clock).await;
     }
     server.verify().await;
