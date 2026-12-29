@@ -1000,9 +1000,12 @@ async fn held_link_state_is_not_told_while_the_switch_is_not_watched() {
         posts
     );
     r.set("stage", |d| d.up = true);
-    assert_eq!(
-        run_for(&mut r, 200).await,
-        [(2, "switch_reachable stage_id".to_string())]
+    // The link is up, as last told: no link message.
+    let posts = run_for(&mut r, 200).await;
+    assert!(
+        !posts.iter().any(|(_, e)| e.contains("connected")),
+        "{:?}",
+        posts
     );
 }
 

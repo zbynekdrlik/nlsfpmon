@@ -11,7 +11,7 @@ use crate::mesh::{
 };
 use crate::reachability::{safe_error, Outcome, Reachability};
 use crate::types::{Clock, Event};
-use crate::webhook::WebhookClient;
+use crate::webhook::{NotTold, WebhookClient};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 
@@ -73,6 +73,7 @@ pub async fn run_mesh_check_within(
     };
     let startup = state.checks_completed == 0;
     let now = clock.now();
+    webhook.begin_mesh_check(now);
     let outcome = state.reachability.observe(fetched.is_ok(), startup, now);
     let check = match fetched {
         Err(e) => {
@@ -166,8 +167,8 @@ async fn process_node(
     if !webhook.is_retry(&event) {
         tracing::info!(node = %r.name, event = name, prev = ?prev, status = ?r.status, meshtype = ?r.meshtype, backhaul = ?r.backhaul, state = ?r.state, "mesh node state change");
     }
-    if webhook.post(&event).await.is_err() {
-        if fault.is_some() {
+    if let Err(e) = webhook.post(&event).await {
+        if matches!(e, NotTold::Failed(_)) && fault.is_some() {
             state.undelivered.insert(r.name.clone());
         }
         return 0; // state uncommitted: retried next check

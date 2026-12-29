@@ -756,3 +756,23 @@ async fn mesh_fault_that_ended_before_it_could_be_delivered_is_told_as_recovered
         ]
     );
 }
+
+// #26: the mesh check has its own, longer interval; a held fault must still be told in the end.
+#[tokio::test]
+async fn flapping_node_is_told_three_times_and_a_lasting_fault_after_an_hour() {
+    let bad = || json(sample_with(|v| stage_on_wlan(v)));
+    let mut answers = vec![good()];
+    for _ in 0..5 {
+        answers.extend([bad(), good()]);
+    }
+    let p = posts(answers.clone(), 1, vec![]).await;
+    assert_eq!(events(&p), ["mesh_fault", "mesh_recovered"].repeat(3));
+    // Ends faulty: held for 60 minutes = 12 checks.
+    answers.extend((0..12).map(|_| bad()));
+    let p = posts(answers.clone(), 1, vec![]).await;
+    assert_eq!(p.len(), 6);
+    answers.extend([bad(), bad()]);
+    let p = posts(answers, 1, vec![]).await;
+    assert_eq!(p.len(), 7);
+    assert_eq!(p[6]["event"], "mesh_fault");
+}

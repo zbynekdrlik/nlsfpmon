@@ -1,7 +1,7 @@
 use crate::config::Config;
 use crate::reachability::safe_error;
 use crate::types::{Clock, Event, Polled, PortStatsSource, SystemClock};
-use crate::webhook::WebhookClient;
+use crate::webhook::{NotTold, WebhookClient};
 use chrono::Utc;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -325,7 +325,6 @@ pub async fn run_cycle(
         .health
         .report(cfg, &observations, startup, webhook, clock.now())
         .await;
-    fires += webhook.post_held().await;
     state.cycles_completed += 1;
     CycleResult {
         fires,
@@ -371,6 +370,7 @@ async fn process_stp(
     };
     let event = event.map(|e| Event {
         switch: Some(identity.to_string()),
+        source: Some(key.to_string()),
         port: Some(bp.interface.clone()),
         role: Some(role),
         timestamp: Utc::now().to_rfc3339(),
@@ -391,8 +391,8 @@ async fn process_stp(
     }
     let mut fired = 0;
     if let Some(event) = event {
-        if webhook.post(&event).await.is_err() {
-            if decision.event == crate::stp::StpEvent::Blocked {
+        if let Err(e) = webhook.post(&event).await {
+            if matches!(e, NotTold::Failed(_)) && decision.event == crate::stp::StpEvent::Blocked {
                 state.stp_undelivered.insert(k);
             }
             return 0; // state uncommitted: retried next cycle
@@ -440,11 +440,11 @@ async fn process_speed(
     let slow_event = || Event {
         event: "port_speed_low",
         switch: Some(identity.to_string()),
+        source: Some(key.to_string()),
         port: Some(ps.name.clone()),
         ..Default::default()
     };
     if !ps.running {
-        webhook.forget(&slow_event());
         cur.speed_grace_used = 0;
         if let Some(t) = cur.speed_told.as_mut() {
             t.same_link_up = false;
@@ -496,7 +496,8 @@ async fn process_speed(
             next_low: prev_low,
         };
     }
-    if rate_mbps.is_some_and(|r| r >= min_mbps) {
+    if !ps.running || rate_mbps.is_some_and(|r| r >= min_mbps) {
+        webhook.forget(&slow_event());
         cur.speed_grace_used = 0;
     }
     // "OK again" is judged against the speed the owner was told about while the current
@@ -531,6 +532,7 @@ async fn process_speed(
         Event {
             event: "port_speed_ok",
             switch: Some(identity.to_string()),
+            source: Some(key.to_string()),
             port: Some(ps.name.clone()),
             text: Some(crate::speed::ok_text(
                 identity,
@@ -551,6 +553,7 @@ async fn process_speed(
         Event {
             event: "port_speed_low",
             switch: Some(identity.to_string()),
+            source: Some(key.to_string()),
             port: Some(ps.name.clone()),
             prev_fcs: None,
             new_fcs: None,
@@ -640,6 +643,7 @@ async fn process_fcs(
         webhook.forget(&Event {
             event: "fcs_error_grew",
             switch: Some(identity.to_string()),
+            source: Some(key.to_string()),
             port: Some(ps.name.clone()),
             ..Default::default()
         });
@@ -652,6 +656,7 @@ async fn process_fcs(
         let event = Event {
             event: "fcs_error_grew",
             switch: Some(identity.to_string()),
+            source: Some(key.to_string()),
             port: Some(ps.name.clone()),
             prev_fcs: Some(p),
             new_fcs: Some(new),
@@ -722,6 +727,7 @@ async fn process_sfp_port(
         CycleEvent::PortDisconnected => Some(Event {
             event: "port_disconnected",
             switch: Some(identity.clone()),
+            source: Some(key.to_string()),
             port: Some(ps.name.clone()),
             prev_fcs: None,
             new_fcs: None,
@@ -736,6 +742,7 @@ async fn process_sfp_port(
         CycleEvent::PortConnected => Some(Event {
             event: "port_connected",
             switch: Some(identity.clone()),
+            source: Some(key.to_string()),
             port: Some(ps.name.clone()),
             prev_fcs: None,
             new_fcs: None,
@@ -754,6 +761,7 @@ async fn process_sfp_port(
         } => Some(Event {
             event: "fcs_error_grew",
             switch: Some(identity.clone()),
+            source: Some(key.to_string()),
             port: Some(ps.name.clone()),
             prev_fcs: Some(*p),
             new_fcs: Some(*n),
@@ -768,6 +776,7 @@ async fn process_sfp_port(
         CycleEvent::PortHealthyAfterReconnect => Some(Event {
             event: "port_healthy_after_reconnect",
             switch: Some(identity.clone()),
+            source: Some(key.to_string()),
             port: Some(ps.name.clone()),
             prev_fcs: None,
             new_fcs: None,
@@ -782,8 +791,17 @@ async fn process_sfp_port(
     };
 
     if let Some(e) = &webhook_event {
-        if webhook.post(e).await.is_err() {
+        if let Err(e) = webhook.post(e).await {
             // State uncommitted: retried next cycle.
+            if matches!(e, NotTold::Held) {
+                // That can take long: the counter is checked meanwhile, and the link is not
+                // "clean" since it was last told as up.
+                if !ps.running && prev.link_up_at.is_some() {
+                    prev.link_up_at = Some(now);
+                    state.set(key, &ps.name, prev);
+                }
+                return process_fcs(key, &identity, ps, None, state, webhook).await;
+            }
             if evt == CycleEvent::PortDisconnected {
                 prev.undelivered_down = true;
                 state.set(key, &ps.name, prev);

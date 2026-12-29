@@ -59,6 +59,10 @@ pub struct Event {
     pub device: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Config name of the switch; `switch` carries its RouterOS identity, which two switches may
+    /// share.
+    #[serde(skip)]
+    pub source: Option<String>,
     /// Remark shown under the message, e.g. that it is the last one (#26).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,

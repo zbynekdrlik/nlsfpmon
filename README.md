@@ -70,7 +70,7 @@ row, repeated about every hour but told at most 3 times per outage (#26; the las
 one recovery message after 2 good checks in a row
 saying how long it lasted (also when the alert itself could not be delivered). Against flapping, a
 new outage is told at the earliest 15 minutes after the previous alert for the same target; one that
-ends before that is not told. After 3 outages within a day, a new one is told only once
+ends before that is not told. After 3 outages told in the last 24 hours, a new one is told only once
 it has lasted an hour. A failure at startup is in the summary (the first of the 3), then repeated
 hourly. When a switch comes back and another one that went down with it (within 5 minutes) does not,
 the missing one is told again after 15 minutes, up to 3 times; one that has been away for longer
@@ -78,11 +78,11 @@ stays silent.
 
 All other alerts share one limit (`src/repeat_limit.rs`), counted per thing (link, FCS, speed, STP
 role of a port; a mesh node): the same message is told 3 times (another rate, device or mesh fault
-is another message). After that the latest state is held back, and told only when it differs from
-the last message and has lasted an hour. A day without any alert about that thing starts afresh. The
-counters are in memory, so a restart of the monitor starts afresh too. The optional field `note`
-says that a message is the last one, or how many were held back; every held-back message is in the
-log (`told often enough; held back`).
+is another message). After that a repeat of what was last told is dropped, and a changed state is told
+when it was true on every check for an hour, or once a day for something that keeps changing. A day
+without any alert about that thing starts afresh. The counters are in memory, so a restart of the
+monitor starts afresh too. The optional field `note` says that a message is the last one for now, or
+how many were held back; the log has them all (`told often enough`).
 
 A slow link on which no MAC is learned is told only after 5 more polls: a PC that boots or sleeps keeps
 its link at 10Mbps for a while.

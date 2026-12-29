@@ -4,7 +4,7 @@
 
 use crate::config::Config;
 use crate::monitor::SwitchObservation;
-use crate::reachability::{human_duration, Outcome, Reachability};
+use crate::reachability::{human_duration, Outcome, Reachability, LAST_NOTE};
 use crate::types::Event;
 use crate::webhook::WebhookClient;
 use chrono::Utc;
@@ -143,13 +143,16 @@ impl SwitchHealth {
     ) -> usize {
         let mut due: Vec<&SwitchObservation> = Vec::new();
         let mut recovered: Vec<(&SwitchObservation, Duration)> = Vec::new();
+        // When the outages began that ended now.
+        let mut ended: Vec<Instant> = Vec::new();
         for o in observations {
             if startup && !o.reachable {
                 self.unlisted.insert(o.config_name.clone());
             }
             let tracker = self.poll.entry(o.config_name.clone()).or_default();
+            let began = tracker.began();
             match tracker.observe(o.reachable, startup, now) {
-                Outcome::Quiet => {}
+                Outcome::Quiet => ended.extend(began.filter(|_| tracker.began().is_none())),
                 Outcome::Alert => due.push(o),
                 Outcome::Recovered { down_for } => recovered.push((o, down_for)),
             }
@@ -162,7 +165,10 @@ impl SwitchHealth {
         let all_failing = observations.len() > 1 && observations.iter().all(|o| !o.reachable);
         if all_failing && !due.is_empty() {
             let mut e = self.all_unreachable(observations);
-            e.note = self.poll[&due[0].config_name].note();
+            e.note = observations
+                .iter()
+                .all(|o| self.poll[&o.config_name].next_is_last())
+                .then(|| LAST_NOTE.to_string());
             if observations
                 .iter()
                 .all(|o| self.poll[&o.config_name].is_outage())
@@ -230,27 +236,24 @@ impl SwitchHealth {
             let e = event("switch_reachable", names, None, text);
             if webhook.post(&e).await.is_ok() {
                 fires += 1;
-                let began: Vec<Instant> = recovered
-                    .iter()
-                    .filter_map(|(o, _)| self.poll[&o.config_name].since())
-                    .collect();
                 for (o, _) in &recovered {
                     self.unlisted.remove(&o.config_name);
                     if let Some(t) = self.poll.get_mut(&o.config_name) {
+                        ended.extend(t.began());
                         t.recovery_delivered();
                     }
                 }
-                for (name, t) in &mut self.poll {
-                    let together = t.since().is_some_and(|s| {
-                        began
-                            .iter()
-                            .any(|b| s.max(*b).saturating_duration_since(s.min(*b)) <= TOGETHER)
-                    });
-                    if t.is_outage() && together {
-                        tracing::info!(switch = %name, "went down with a switch that is back; told again if it stays away");
-                        t.tell_again(now);
-                    }
-                }
+            }
+        }
+        for (name, t) in &mut self.poll {
+            let together = t.began().is_some_and(|s| {
+                ended
+                    .iter()
+                    .any(|b| s.max(*b).saturating_duration_since(s.min(*b)) <= TOGETHER)
+            });
+            if t.is_outage() && together {
+                tracing::info!(switch = %name, "went down with a switch that is back; told again if it stays away");
+                t.tell_again(now);
             }
         }
         fires

@@ -11,7 +11,7 @@
 //!
 //! Pure state: the caller posts and confirms the delivery, so a failed post is retried.
 
-use crate::repeat_limit::{FORGET_AFTER, MAX_TOLD};
+use crate::repeat_limit::{DAY, MAX_TOLD};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,7 +33,7 @@ const MIN_ALERT_GAP: Duration = Duration::from_secs(15 * 60);
 /// After `MAX_TOLD` outages within a day a new one must last this long to be told.
 const LASTING: Duration = Duration::from_secs(3600);
 /// `Event::note` of the last message about an outage.
-const LAST_NOTE: &str = "Last message about this until it works again.";
+pub const LAST_NOTE: &str = "Last message about this until it works again.";
 
 #[derive(Debug, Clone, Default)]
 pub struct Reachability {
@@ -53,8 +53,12 @@ pub struct Reachability {
     alert_due: bool,
     /// Messages about the current outage.
     messages: u32,
-    /// Outages told, each within a day of the previous one.
-    outages: u32,
+    /// The current outage is in `outages`.
+    counted: bool,
+    /// When the outages of the last day were first told.
+    outages: Vec<Instant>,
+    /// This has been an outage, not just one failed check.
+    out: bool,
 }
 
 impl Reachability {
@@ -64,7 +68,11 @@ impl Reachability {
             self.fails = 0;
             self.goods = self.goods.saturating_add(1);
             let Some(since) = self.since.filter(|_| self.alert_due) else {
-                self.since = None;
+                // An outage nobody was told about ends by the same rule as any other.
+                if self.goods >= IN_A_ROW {
+                    self.since = None;
+                    self.out = false;
+                }
                 return Outcome::Quiet;
             };
             let end = *self.recovered_at.get_or_insert(now);
@@ -78,6 +86,7 @@ impl Reachability {
         self.goods = 0;
         self.fails = self.fails.saturating_add(1);
         self.since.get_or_insert(now);
+        self.out |= self.fails >= IN_A_ROW;
         self.recovered_at = None;
         if startup {
             self.alert_delivered(now);
@@ -94,7 +103,13 @@ impl Reachability {
                 .is_some_and(|t| now.saturating_duration_since(t) >= LASTING);
             self.fails >= IN_A_ROW
                 && waited(MIN_ALERT_GAP)
-                && (self.outages < MAX_TOLD || waited(FORGET_AFTER) || lasted)
+                && (lasted
+                    || self
+                        .outages
+                        .iter()
+                        .filter(|t| now.saturating_duration_since(**t) < DAY)
+                        .count()
+                        < MAX_TOLD as usize)
         };
         if !due {
             return Outcome::Quiet;
@@ -119,17 +134,23 @@ impl Reachability {
         self.goods = 0;
         if !self.alert_due {
             self.since = None;
+            self.out = false;
         }
     }
 
     /// First failure of the current outage.
-    pub fn since(&self) -> Option<Instant> {
-        self.since
+    pub fn began(&self) -> Option<Instant> {
+        self.since.filter(|_| self.out || self.told)
+    }
+
+    /// The next message about this outage is the last one.
+    pub fn next_is_last(&self) -> bool {
+        self.messages + 1 >= MAX_TOLD
     }
 
     /// `Event::note` for the alert that is due now.
     pub fn note(&self) -> Option<String> {
-        (self.messages + 1 == MAX_TOLD).then(|| LAST_NOTE.to_string())
+        self.next_is_last().then(|| LAST_NOTE.to_string())
     }
 
     /// Something else that failed together with this works again: if this still does not in
@@ -141,11 +162,11 @@ impl Reachability {
     }
 
     pub fn alert_delivered(&mut self, now: Instant) {
-        if !self.told {
-            let recent = self
-                .told_at
-                .is_some_and(|t| now.saturating_duration_since(t) < FORGET_AFTER);
-            self.outages = if recent { self.outages + 1 } else { 1 };
+        if !self.counted {
+            self.counted = true;
+            self.outages
+                .retain(|t| now.saturating_duration_since(*t) < DAY);
+            self.outages.push(now);
         }
         self.messages = self.messages.saturating_add(1);
         self.told = true;
@@ -156,7 +177,7 @@ impl Reachability {
     pub fn recovery_delivered(&mut self) {
         *self = Self {
             told_at: self.told_at,
-            outages: self.outages,
+            outages: std::mem::take(&mut self.outages),
             ..Self::default()
         };
     }
