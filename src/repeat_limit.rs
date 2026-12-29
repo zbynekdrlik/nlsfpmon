@@ -43,6 +43,9 @@ struct Told {
     /// State in the last delivered message.
     last_state: Option<String>,
     waiting: Option<Waiting>,
+    /// Another state was due but could not be posted: its end is told even if the owner last
+    /// heard the same.
+    owed: bool,
     /// Messages not sent since the last delivered one.
     dropped: u32,
     last_asked: Instant,
@@ -74,7 +77,7 @@ fn classify(e: &Event) -> Option<(Topic, String)> {
         "port_speed_ok" => ("speed", "ok".to_string()),
         "port_blocked" => ("stp", "blocked".to_string()),
         "port_unblocked" => ("stp", "ok".to_string()),
-        "mesh_fault" => ("mesh", format!("{:?}", e.observed)),
+        "mesh_fault" => ("mesh", format!("{:?}", e.fault)),
         "mesh_recovered" => ("mesh", "ok".to_string()),
         _ => return None,
     };
@@ -98,6 +101,7 @@ impl RepeatLimit {
             messages: HashMap::new(),
             last_state: None,
             waiting: None,
+            owed: false,
             dropped: 0,
             last_asked: now,
         };
@@ -113,7 +117,9 @@ impl RepeatLimit {
             .filter(|w| w.state == state && w.check + 1 >= check);
         let told = t.messages.get(&message(event, &state)).copied();
         let count = told.map_or(0, |(n, _)| n);
+        let same_as_told = t.last_state.as_ref() == Some(&state);
         if count < MAX_TOLD {
+            t.owed |= !same_as_told;
             return Verdict::Send((count + 1 == MAX_TOLD).then(|| {
                 format!(
                     "Last message for now: told {} times. More only if it changes for over {}, or once a day.",
@@ -122,7 +128,10 @@ impl RepeatLimit {
                 )
             }));
         }
-        if t.last_state.as_ref() == Some(&state) {
+        if same_as_told && t.owed {
+            return Verdict::Send(None);
+        }
+        if same_as_told {
             t.dropped += 1;
             return Verdict::Known;
         }
@@ -136,6 +145,7 @@ impl RepeatLimit {
         let lasted = now.saturating_duration_since(w.since);
         let a_day_ago = told.is_none_or(|(_, at)| now.saturating_duration_since(at) >= DAY);
         if lasted >= STEADY || a_day_ago {
+            t.owed = true;
             return Verdict::Send(Some(format!("{} earlier messages held back.", t.dropped)));
         }
         if first {
@@ -154,7 +164,21 @@ impl RepeatLimit {
             *m = (m.0.saturating_add(1), now);
             t.last_state = Some(state);
             t.waiting = None;
+            t.owed = false;
             t.dropped = 0;
+        }
+    }
+
+    /// One failed poll of this switch (config name) says nothing: its waiting states go on.
+    pub fn skip_check(&mut self, switch: &str) {
+        for (topic, t) in &mut self.topics {
+            if let Some(w) = t
+                .waiting
+                .as_mut()
+                .filter(|_| topic.1.as_deref() == Some(switch))
+            {
+                w.check += 1;
+            }
         }
     }
 
@@ -260,9 +284,9 @@ mod tests {
         for e in [port, switch, ev("port_disconnected")] {
             assert!(tell(&mut l, &e, t, 0));
         }
-        for observed in ["missing", "backhaul wlan0"] {
+        for fault in ["missing", "backhaul"] {
             let fault = Event {
-                observed: Some(observed.into()),
+                fault: Some(fault.into()),
                 ..ev("mesh_fault")
             };
             assert_eq!((0..5).filter(|_| tell(&mut l, &fault, t, 0)).count(), 3);

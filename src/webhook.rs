@@ -101,6 +101,11 @@ impl WebhookClient {
         c.now = now;
     }
 
+    /// One failed poll of this switch: it could not ask in this check (see `repeat_limit`).
+    pub fn skip_check(&self, switch: &str) {
+        lock(&self.repeats).skip_check(switch);
+    }
+
     /// A new mesh check starts.
     pub fn begin_mesh_check(&self, now: Instant) {
         let mut c = lock(&self.checks);

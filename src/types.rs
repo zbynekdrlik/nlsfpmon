@@ -63,6 +63,9 @@ pub struct Event {
     /// share.
     #[serde(skip)]
     pub source: Option<String>,
+    /// Kind of a mesh fault (`NodeResult::fault_kind`): `observed` without what flaps by itself.
+    #[serde(skip)]
+    pub fault: Option<String>,
     /// Remark shown under the message, e.g. that it is the last one (#26).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,

@@ -156,6 +156,9 @@ impl Reachability {
     /// Something else that failed together with this works again: if this still does not in
     /// 15 minutes, it is news, told up to 3 times.
     pub fn tell_again(&mut self, now: Instant) {
+        if !self.told {
+            return; // its alert is still due
+        }
         self.told = false;
         self.told_at = Some(now);
         self.messages = 0;

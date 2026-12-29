@@ -157,6 +157,7 @@ async fn process_node(
         event: name,
         node: Some(r.name.clone()),
         observed: Some(observed),
+        fault: fault.clone(),
         expected: Some(r.expected_rule().to_string()),
         meshtype: r.meshtype.clone(),
         backhaul: r.backhaul.clone(),

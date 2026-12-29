@@ -257,6 +257,7 @@ pub async fn run_cycle(
                     tracing::debug!(switch = %identity, error = %error, "poll still failing");
                 } else {
                     tracing::warn!(switch = %identity, error = %error, "poll failed, skipping switch this cycle");
+                    webhook.skip_check(&sw.name);
                 }
                 observations.push(SwitchObservation {
                     config_name: sw.name.clone(),
@@ -591,8 +592,12 @@ async fn process_speed(
     let event = event.or(ok_event);
     let mut fired = 0;
     if let Some(event) = event {
-        if webhook.post(&event).await.is_err() {
+        if let Err(e) = webhook.post(&event).await {
             // Keep speed_low uncommitted for the retry, but remember the expectation.
+            // "OK again" follows from `speed_told`; while it is held, a new slow link is news.
+            if recovered && matches!(e, NotTold::Held) {
+                cur.speed_low = decision.next_low;
+            }
             state.set(key, &ps.name, cur);
             return 0;
         }
