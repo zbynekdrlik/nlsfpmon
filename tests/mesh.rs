@@ -756,3 +756,59 @@ async fn mesh_fault_that_ended_before_it_could_be_delivered_is_told_as_recovered
         ]
     );
 }
+
+// #26: the mesh check has its own, longer interval; a held fault must still be told in the end.
+#[tokio::test]
+async fn flapping_node_is_told_three_times_and_a_lasting_fault_after_an_hour() {
+    let bad = || json(sample_with(|v| stage_on_wlan(v)));
+    let mut answers = vec![good()];
+    for _ in 0..5 {
+        answers.extend([bad(), good()]);
+    }
+    let p = posts(answers.clone(), 1, vec![]).await;
+    assert_eq!(events(&p), ["mesh_fault", "mesh_recovered"].repeat(3));
+    // Ends faulty: held for 60 minutes = 12 checks.
+    answers.extend((0..12).map(|_| bad()));
+    let p = posts(answers.clone(), 1, vec![]).await;
+    assert_eq!(p.len(), 6);
+    answers.extend([bad(), bad()]);
+    let p = posts(answers, 1, vec![]).await;
+    assert_eq!(p.len(), 7);
+    assert_eq!(p[6]["event"], "mesh_fault");
+}
+
+// Second review of PR #27: the WiFi band changes by itself and is not another fault.
+#[tokio::test]
+async fn lasting_fault_with_a_changing_band_is_told_after_an_hour() {
+    let band = |b: &str| {
+        let b = b.to_string();
+        json(sample_with(move |v| {
+            v[1]["sysreport"]["backhaul"] = b.clone().into()
+        }))
+    };
+    let mut answers = vec![good()];
+    for b in ["wlan0", "wlan1"].repeat(3) {
+        answers.extend([band(b), good()]);
+    }
+    let before = posts(answers.clone(), 1, vec![]).await.len();
+    for _ in 0..8 {
+        answers.extend([band("wlan0"), band("wlan1")]);
+    }
+    let p = posts(answers, 1, vec![]).await;
+    assert_eq!(p.len(), before + 1, "{:?}", events(&p));
+    assert_eq!(p[before]["event"], "mesh_fault");
+}
+
+#[tokio::test]
+async fn one_failed_mesh_read_does_not_restart_the_hour() {
+    let bad = || json(sample_with(|v| stage_on_wlan(v)));
+    let mut answers = vec![good()];
+    for _ in 0..3 {
+        answers.extend([bad(), good()]);
+    }
+    answers.extend((0..5).map(|_| bad()));
+    answers.push(boom());
+    answers.extend((0..7).map(|_| bad()));
+    let p = posts(answers, 2, vec![]).await;
+    assert_eq!(p.len(), 7, "{:?}", events(&p));
+}

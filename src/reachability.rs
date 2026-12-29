@@ -2,13 +2,16 @@
 //! the mesh check and the duplicate-switch check:
 //!
 //! * alert on the 2nd failure in a row (one blip is not an outage);
-//! * repeat about every hour, by elapsed time, while it lasts;
+//! * repeat about every hour, by elapsed time, but tell one outage at most 3 times (#26);
 //! * one recovery message after 2 good checks in a row, saying how long nobody was watching;
 //! * a new outage soon after the last alert waits (flapping), but a lasting one is told;
-//! * a failure in the first check after start is covered by the startup summary, then repeated.
+//! * after 3 outages in a day, only one that has lasted an hour is told;
+//! * a failure in the first check after start is covered by the startup summary (the first of the
+//!   3), then repeated.
 //!
 //! Pure state: the caller posts and confirms the delivery, so a failed post is retried.
 
+use crate::repeat_limit::{DAY, MAX_TOLD};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +30,10 @@ const IN_A_ROW: u32 = 2;
 const REMIND_AFTER: Duration = Duration::from_secs(3600);
 /// Flapping: a new outage is not told sooner than this after the previous alert.
 const MIN_ALERT_GAP: Duration = Duration::from_secs(15 * 60);
+/// After `MAX_TOLD` outages within a day a new one must last this long to be told.
+const LASTING: Duration = Duration::from_secs(3600);
+/// `Event::note` of the last message about an outage.
+pub const LAST_NOTE: &str = "Last message about this until it works again.";
 
 #[derive(Debug, Clone, Default)]
 pub struct Reachability {
@@ -44,6 +51,14 @@ pub struct Reachability {
     told_at: Option<Instant>,
     /// An alert was due, delivered or not: the recovery must be told.
     alert_due: bool,
+    /// Messages about the current outage.
+    messages: u32,
+    /// The current outage is in `outages`.
+    counted: bool,
+    /// When the outages of the last day were first told.
+    outages: Vec<Instant>,
+    /// This has been an outage, not just one failed check.
+    out: bool,
 }
 
 impl Reachability {
@@ -53,7 +68,11 @@ impl Reachability {
             self.fails = 0;
             self.goods = self.goods.saturating_add(1);
             let Some(since) = self.since.filter(|_| self.alert_due) else {
-                self.since = None;
+                // An outage nobody was told about ends by the same rule as any other.
+                if self.goods >= IN_A_ROW {
+                    self.since = None;
+                    self.out = false;
+                }
                 return Outcome::Quiet;
             };
             let end = *self.recovered_at.get_or_insert(now);
@@ -67,6 +86,7 @@ impl Reachability {
         self.goods = 0;
         self.fails = self.fails.saturating_add(1);
         self.since.get_or_insert(now);
+        self.out |= self.fails >= IN_A_ROW;
         self.recovered_at = None;
         if startup {
             self.alert_delivered(now);
@@ -76,9 +96,20 @@ impl Reachability {
                 .is_none_or(|t| now.saturating_duration_since(t) >= d)
         };
         let due = if self.told {
-            waited(REMIND_AFTER)
+            self.messages < MAX_TOLD && waited(REMIND_AFTER)
         } else {
-            self.fails >= IN_A_ROW && waited(MIN_ALERT_GAP)
+            let lasted = self
+                .since
+                .is_some_and(|t| now.saturating_duration_since(t) >= LASTING);
+            self.fails >= IN_A_ROW
+                && waited(MIN_ALERT_GAP)
+                && (lasted
+                    || self
+                        .outages
+                        .iter()
+                        .filter(|t| now.saturating_duration_since(**t) < DAY)
+                        .count()
+                        < MAX_TOLD as usize)
         };
         if !due {
             return Outcome::Quiet;
@@ -103,10 +134,44 @@ impl Reachability {
         self.goods = 0;
         if !self.alert_due {
             self.since = None;
+            self.out = false;
         }
     }
 
+    /// First failure of the current outage.
+    pub fn began(&self) -> Option<Instant> {
+        self.since.filter(|_| self.out || self.told)
+    }
+
+    /// The next message about this outage is the last one.
+    pub fn next_is_last(&self) -> bool {
+        self.messages + 1 >= MAX_TOLD
+    }
+
+    /// `Event::note` for the alert that is due now.
+    pub fn note(&self) -> Option<String> {
+        self.next_is_last().then(|| LAST_NOTE.to_string())
+    }
+
+    /// Something else that failed together with this works again: if this still does not in
+    /// 15 minutes, it is news, told up to 3 times.
+    pub fn tell_again(&mut self, now: Instant) {
+        if !self.told {
+            return; // its alert is still due
+        }
+        self.told = false;
+        self.told_at = Some(now);
+        self.messages = 0;
+    }
+
     pub fn alert_delivered(&mut self, now: Instant) {
+        if !self.counted {
+            self.counted = true;
+            self.outages
+                .retain(|t| now.saturating_duration_since(*t) < DAY);
+            self.outages.push(now);
+        }
+        self.messages = self.messages.saturating_add(1);
         self.told = true;
         self.told_at = Some(now);
         self.alert_due = true;
@@ -115,6 +180,7 @@ impl Reachability {
     pub fn recovery_delivered(&mut self) {
         *self = Self {
             told_at: self.told_at,
+            outages: std::mem::take(&mut self.outages),
             ..Self::default()
         };
     }
@@ -255,7 +321,7 @@ mod tests {
     fn slow_flapping_alerts_at_most_every_15_minutes() {
         let (alerts, recoveries) = run(240, |m| m % 4 >= 2);
         assert!(alerts.windows(2).all(|w| w[1] - w[0] >= 15), "{:?}", alerts);
-        assert!(alerts.len() > 8, "{:?}", alerts);
+        assert_eq!(alerts.len(), 3, "then only a lasting one: {:?}", alerts);
         assert_eq!(alerts.len(), recoveries.len());
     }
 

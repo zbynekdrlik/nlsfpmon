@@ -976,7 +976,7 @@ dependencies = [
 
 [[package]]
 name = "nlsfpmon"
-version = "0.7.3-dev.1"
+version = "0.8.0-dev.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -990,6 +990,7 @@ dependencies = [
  "serde_yaml",
  "sha2",
  "tempfile",
+ "thiserror",
  "tokio",
  "tracing",
  "tracing-subscriber",

@@ -59,6 +59,16 @@ pub struct Event {
     pub device: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Config name of the switch; `switch` carries its RouterOS identity, which two switches may
+    /// share.
+    #[serde(skip)]
+    pub source: Option<String>,
+    /// Kind of a mesh fault (`NodeResult::fault_kind`): `observed` without what flaps by itself.
+    #[serde(skip)]
+    pub fault: Option<String>,
+    /// Remark shown under the message, e.g. that it is the last one (#26).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// STP role of a bridge port (`port_blocked` / `port_unblocked`), e.g. `alternate-port`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,

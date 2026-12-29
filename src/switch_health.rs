@@ -4,7 +4,7 @@
 
 use crate::config::Config;
 use crate::monitor::SwitchObservation;
-use crate::reachability::{human_duration, Outcome, Reachability};
+use crate::reachability::{human_duration, Outcome, Reachability, LAST_NOTE};
 use crate::types::Event;
 use crate::webhook::WebhookClient;
 use chrono::Utc;
@@ -43,6 +43,9 @@ const RATE: Read = Read {
     blind: "slow links",
     error: |o| o.rate_error.as_ref(),
 };
+
+/// Switches whose outages began this close together went down together (one power switch).
+const TOGETHER: Duration = Duration::from_secs(5 * 60);
 
 /// Keyed by config switch name, except `duplicates` (by RouterOS identity).
 #[derive(Debug, Default)]
@@ -117,6 +120,26 @@ impl SwitchHealth {
                 .await
     }
 
+    /// The switch is already known to be unreachable: no need to log every failed poll.
+    pub fn is_out(&self, config_name: &str) -> bool {
+        self.poll.get(config_name).is_some_and(|t| t.is_outage())
+    }
+
+    /// The STP roles / link speeds are already known to be unreadable.
+    pub fn is_blind_to_stp(&self, config_name: &str) -> bool {
+        self.is_blind(&STP, config_name)
+    }
+
+    pub fn is_blind_to_rates(&self, config_name: &str) -> bool {
+        self.is_blind(&RATE, config_name)
+    }
+
+    fn is_blind(&self, read: &Read, config_name: &str) -> bool {
+        self.reads
+            .get(&(read.unreachable, config_name.to_string()))
+            .is_some_and(|t| t.is_outage())
+    }
+
     /// Last known RouterOS identity, else the config name.
     pub fn name(&self, config_name: &str) -> String {
         self.identities
@@ -135,13 +158,16 @@ impl SwitchHealth {
     ) -> usize {
         let mut due: Vec<&SwitchObservation> = Vec::new();
         let mut recovered: Vec<(&SwitchObservation, Duration)> = Vec::new();
+        // When the outages began that ended now.
+        let mut ended: Vec<Instant> = Vec::new();
         for o in observations {
             if startup && !o.reachable {
                 self.unlisted.insert(o.config_name.clone());
             }
             let tracker = self.poll.entry(o.config_name.clone()).or_default();
+            let began = tracker.began();
             match tracker.observe(o.reachable, startup, now) {
-                Outcome::Quiet => {}
+                Outcome::Quiet => ended.extend(began.filter(|_| tracker.began().is_none())),
                 Outcome::Alert => due.push(o),
                 Outcome::Recovered { down_for } => recovered.push((o, down_for)),
             }
@@ -153,13 +179,15 @@ impl SwitchHealth {
         // wait for those; if they answer after all, the others alert on their own.
         let all_failing = observations.len() > 1 && observations.iter().all(|o| !o.reachable);
         if all_failing && !due.is_empty() {
+            let mut e = self.all_unreachable(observations);
+            e.note = observations
+                .iter()
+                .all(|o| self.poll[&o.config_name].next_is_last())
+                .then(|| LAST_NOTE.to_string());
             if observations
                 .iter()
                 .all(|o| self.poll[&o.config_name].is_outage())
-                && webhook
-                    .post(&self.all_unreachable(observations))
-                    .await
-                    .is_ok()
+                && webhook.post(&e).await.is_ok()
             {
                 fires += 1;
                 for t in self.poll.values_mut() {
@@ -178,7 +206,8 @@ impl SwitchHealth {
                 host(cfg, &o.config_name),
                 error
             );
-            let e = event("switch_unreachable", name, Some(error), text);
+            let mut e = event("switch_unreachable", name, Some(error), text);
+            e.note = self.poll[&o.config_name].note();
             if webhook.post(&e).await.is_ok() {
                 fires += 1;
                 if let Some(t) = self.poll.get_mut(&o.config_name) {
@@ -225,9 +254,21 @@ impl SwitchHealth {
                 for (o, _) in &recovered {
                     self.unlisted.remove(&o.config_name);
                     if let Some(t) = self.poll.get_mut(&o.config_name) {
+                        ended.extend(t.began());
                         t.recovery_delivered();
                     }
                 }
+            }
+        }
+        for (name, t) in &mut self.poll {
+            let together = t.began().is_some_and(|s| {
+                ended
+                    .iter()
+                    .any(|b| s.max(*b).saturating_duration_since(s.min(*b)) <= TOGETHER)
+            });
+            if t.is_outage() && together {
+                tracing::info!(switch = %name, "went down with a switch that is back; told again if it stays away");
+                t.tell_again(now);
             }
         }
         fires
@@ -297,7 +338,8 @@ impl SwitchHealth {
                         host(cfg, &o.config_name),
                         error
                     );
-                    let e = event(read.unreachable, name, Some(error), text);
+                    let mut e = event(read.unreachable, name, Some(error), text);
+                    e.note = tracker.note();
                     if webhook.post(&e).await.is_ok() {
                         fires += 1;
                         tracker.alert_delivered(now);
@@ -371,7 +413,8 @@ impl SwitchHealth {
                          switch and another switch is NOT being watched",
                         error
                     );
-                    let e = event("switch_duplicate", switches, Some(error), text);
+                    let mut e = event("switch_duplicate", switches, Some(error), text);
+                    e.note = d.tracker.note();
                     if webhook.post(&e).await.is_ok() {
                         fires += 1;
                         d.tracker.alert_delivered(now);

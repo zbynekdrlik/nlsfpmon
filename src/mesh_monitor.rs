@@ -11,7 +11,7 @@ use crate::mesh::{
 };
 use crate::reachability::{safe_error, Outcome, Reachability};
 use crate::types::{Clock, Event};
-use crate::webhook::WebhookClient;
+use crate::webhook::{NotTold, WebhookClient};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 
@@ -73,9 +73,13 @@ pub async fn run_mesh_check_within(
     };
     let startup = state.checks_completed == 0;
     let now = clock.now();
+    webhook.begin_mesh_check(now);
     let outcome = state.reachability.observe(fetched.is_ok(), startup, now);
     let check = match fetched {
         Err(e) => {
+            if !state.reachability.is_outage() {
+                webhook.skip_check(Some("mesh"), None);
+            }
             let err = safe_error(&format!("{:#}", e), &cfg.password);
             tracing::info!(checked_at = %checked_at, url = %client.url(), status = "unreachable", error = %err, "mesh check");
             if outcome == Outcome::Alert {
@@ -83,6 +87,7 @@ pub async fn run_mesh_check_within(
                     event: "mesh_unreachable",
                     error: Some(err.clone()),
                     text: Some(unreachable_text(client.url(), &err)),
+                    note: state.reachability.note(),
                     timestamp: checked_at.clone(),
                     ..Default::default()
                 };
@@ -155,6 +160,7 @@ async fn process_node(
         event: name,
         node: Some(r.name.clone()),
         observed: Some(observed),
+        fault: fault.clone(),
         expected: Some(r.expected_rule().to_string()),
         meshtype: r.meshtype.clone(),
         backhaul: r.backhaul.clone(),
@@ -165,8 +171,8 @@ async fn process_node(
     if !webhook.is_retry(&event) {
         tracing::info!(node = %r.name, event = name, prev = ?prev, status = ?r.status, meshtype = ?r.meshtype, backhaul = ?r.backhaul, state = ?r.state, "mesh node state change");
     }
-    if webhook.post(&event).await.is_err() {
-        if fault.is_some() {
+    if let Err(e) = webhook.post(&event).await {
+        if matches!(e, NotTold::Failed(_)) && fault.is_some() {
             state.undelivered.insert(r.name.clone());
         }
         return 0; // state uncommitted: retried next check
