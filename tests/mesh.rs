@@ -776,3 +776,25 @@ async fn flapping_node_is_told_three_times_and_a_lasting_fault_after_an_hour() {
     assert_eq!(p.len(), 7);
     assert_eq!(p[6]["event"], "mesh_fault");
 }
+
+// Second review of PR #27: the WiFi band changes by itself and is not another fault.
+#[tokio::test]
+async fn lasting_fault_with_a_changing_band_is_told_after_an_hour() {
+    let band = |b: &str| {
+        let b = b.to_string();
+        json(sample_with(move |v| {
+            v[1]["sysreport"]["backhaul"] = b.clone().into()
+        }))
+    };
+    let mut answers = vec![good()];
+    for b in ["wlan0", "wlan1"].repeat(3) {
+        answers.extend([band(b), good()]);
+    }
+    let before = posts(answers.clone(), 1, vec![]).await.len();
+    for _ in 0..8 {
+        answers.extend([band("wlan0"), band("wlan1")]);
+    }
+    let p = posts(answers, 1, vec![]).await;
+    assert_eq!(p.len(), before + 1, "{:?}", events(&p));
+    assert_eq!(p[before]["event"], "mesh_fault");
+}
